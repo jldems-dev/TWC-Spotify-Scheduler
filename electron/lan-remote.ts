@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createSocket, type Socket } from "node:dgram";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { isIPv4 } from "node:net";
@@ -44,6 +45,7 @@ type Dependencies = {
   theme?: { stylesheet: string; assetDirectory: string };
   brandLogo?: () => Promise<{ bytes: Buffer; mime: string } | null>;
   pairings?: LanPairings;
+  discoveryName?: string;
   clientSync?: ClientSync;
   clientAudio?: { queue: ClientAudioQueue; read: (kind: AudioKind, id: string) => Promise<{ bytes: Buffer; mime: string }> };
 };
@@ -114,6 +116,29 @@ function playbackView(value: any): Playback {
 export class LanRemote {
   private server: Server | null = null;
   private endpoint: { address: string; port: number } | null = null;
+  private discovery?: Socket;
+
+  private startDiscovery(network: Network, port: number, name: string) {
+    const socket = createSocket("udp4");
+    this.discovery = socket;
+    socket.on("error", () => {
+      if (this.discovery === socket) this.discovery = undefined;
+      socket.close();
+    });
+    let windowAt = 0;
+    let replies = 0;
+    socket.on("message", (message, peer) => {
+      if (this.discovery !== socket || !this.endpoint || !isLanPeer(peer.address, network) || message.length !== 45) return;
+      const probe = /^twc-discover:([a-f0-9]{32})$/.exec(message.toString("ascii"));
+      if (!probe) return;
+      if (Date.now() - windowAt >= 1000) { windowAt = Date.now(); replies = 0; }
+      if (++replies > 40) return;
+      const response = JSON.stringify({ probe: probe[1], name, address: network.address, port });
+      socket.send(response, peer.port, peer.address, () => {});
+    });
+    // Broadcast packets arrive on a wildcard socket. HTTP and replies remain subnet-restricted.
+    socket.bind(38943, "0.0.0.0");
+  }
   private accessCode = "";
   private enabled = false;
   private error: string | null = null;
@@ -261,6 +286,19 @@ export class LanRemote {
         /^\/api\/playback\.playlist(?:\?|$)/.test(route);
       const command = volumeRequest ? "volume" : req.method === "POST" && commandRoutes.get(route as Parameters<typeof commandRoutes.get>[0]);
       const pairing = this.deps.pairings;
+      if (pairing && req.method === "POST" && route === "/api/pairing.request") {
+        const key = /^Request ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization || "")?.[1];
+        const name = req.headers["x-twc-client"];
+        if (!key || typeof name !== "string" || !/^[ -~]{1,64}$/.test(name) || !name.trim())
+          return reply(res, 400, { error: "Invalid pairing request." });
+        const request = pairing.request(key, name.trim(), peer);
+        return request ? reply(res, 201, request) : reply(res, 429, { error: "Too many pairing requests. Try again shortly." });
+      }
+      if (pairing && req.method === "POST" && route === "/api/pairing.claim") {
+        const key = /^Request ([A-Za-z0-9_-]{43})$/.exec(req.headers.authorization || "")?.[1];
+        if (!key) return reply(res, 401, { status: "authentication-failed" });
+        return reply(res, 200, await pairing.redeem(key, peer));
+      }
       const createPairing = !!pairing && req.method === "POST" && route === "/api/pairing.create";
       const revokePairing = !!pairing && req.method === "POST" && route === "/api/pairing.revoke";
       const clientAudio = this.deps.clientAudio;
@@ -280,7 +318,8 @@ export class LanRemote {
       const paired = !createPairing && !!deviceToken && !!pairing && await pairing.allows(deviceToken);
       if (this.server !== server || req.socket.destroyed) return;
       if (statusRequest && deviceToken && !paired)
-        return reply(res, 401, { error: "Pairing is invalid, expired, or revoked." });
+        return reply(res, 401, { error: "Pairing is invalid, expired, or revoked.", revoked: await pairing?.revoked(deviceToken) });
+      if (paired && (statusRequest || audioPoll)) void pairing.seen(deviceToken, peer)?.catch(() => {});
       if (createPairing && accessCode) {
         const token = await pairing.issue();
         return token ? reply(res, 201, { token }) : reply(res, 409, { error: "Admin has reached its pairing limit." });
@@ -464,6 +503,7 @@ export class LanRemote {
         if (this.server === server && bound && typeof bound !== "string") {
           this.endpoint = { address: network.address, port: bound.port };
           this.accessCode = token;
+          if (this.deps.discoveryName) this.startDiscovery(network, bound.port, this.deps.discoveryName);
         }
         resolve();
       });
@@ -471,6 +511,10 @@ export class LanRemote {
   }
 
   async close() {
+    const discovery = this.discovery;
+    this.discovery = undefined;
+    discovery?.close();
+    this.deps.pairings?.clearRequests();
     const server = this.server;
     this.server = null;
     this.endpoint = null;

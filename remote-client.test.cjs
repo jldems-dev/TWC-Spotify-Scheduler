@@ -14,6 +14,48 @@ const desktop = require("./package.json").build;
 const clientPackage = require("./remote-client/package.json");
 const { createClientUpdates, releaseBase } = require("./remote-client/client-updater.cjs");
 
+it("collects multiple Scheduler discovery replies and ignores duplicates and out-of-subnet addresses", async () => {
+  const filename = path.join(__dirname, "remote-client", "discovery.cjs");
+  const source = await fs.readFile(filename, "utf8");
+  const localRequire = createRequire(filename);
+  const module = { exports: {} };
+  let finish;
+  class Socket extends EventEmitter {
+    bind(_port, _address, ready) { ready(); }
+    setBroadcast() {}
+    close() {}
+    send(request, port, address) {
+      assert.equal(port, 38943);
+      assert.equal(address, "192.168.1.255");
+      const probe = request.toString().slice("twc-discover:".length);
+      const reply = (name, ip, nonce = probe) => this.emit("message",
+        Buffer.from(JSON.stringify({ name, address: ip, port: 38942, probe: nonce })), { address: ip, port });
+      reply("Office", "192.168.1.12");
+      reply("Office", "192.168.1.12");
+      reply("Shop", "192.168.1.24");
+      reply("Wrong subnet", "192.168.2.20");
+      reply("Wrong probe", "192.168.1.30", "wrong");
+    }
+  }
+  runInNewContext(source, {
+    module, Buffer, clearTimeout() {},
+    setTimeout(callback, delay) { if (delay === 1500) finish = callback; },
+    require(name) {
+      if (name === "node:dgram") return { createSocket: () => new Socket() };
+      if (name === "node:os") return { networkInterfaces: () => ({
+        Ethernet: [{ family: "IPv4", address: "192.168.1.40", netmask: "255.255.255.0" }],
+      }) };
+      return localRequire(name);
+    },
+  });
+  const result = module.exports.discoverSchedulers();
+  finish();
+  assert.deepEqual(JSON.parse(JSON.stringify(await result)), [
+    { name: "Office", address: "http://192.168.1.12:38942" },
+    { name: "Shop", address: "http://192.168.1.24:38942" },
+  ]);
+});
+
 describe("TWC Spotify Client for Windows", () => {
   it("renders synchronized configuration without redeclaring the preload bridge or initializing twice", async () => {
     const vm = require("node:vm");
@@ -1220,7 +1262,7 @@ it("keeps the Client connection setup collapsed across startup, offline recovery
   const nodes = new Map();
   const node = id => {
     if (!nodes.has(id)) nodes.set(id, {
-      dataset: {}, value: "", addEventListener(event, callback) { this[event] = callback; }, setAttribute() {},
+      dataset: {}, value: "", hidden: id === "server-form", replaceChildren() {}, add() {}, addEventListener(event, callback) { this[event] = callback; }, setAttribute() {},
       getBoundingClientRect: () => ({ height: 152 }),
     });
     return nodes.get(id);
@@ -1236,10 +1278,13 @@ it("keeps the Client connection setup collapsed across startup, offline recovery
   let reportedHeight;
   const calls = [];
   let returned = 0;
+  let pollPairing;
+  let connections = 0;
   const submit = () => node("server-form").submit({ preventDefault() {} });
   const drawn = () => new Promise(resolve => setImmediate(resolve));
   runInNewContext(source, {
-    URL, document: { getElementById: node, documentElement: { classList: { toggle() {} } } },
+    URL, Option: class { constructor(text, value) { Object.assign(this, { text, value }); } },
+    setInterval() {}, clearInterval() {}, setTimeout(callback) { pollPairing = callback; }, document: { getElementById: node, documentElement: { classList: { toggle() {} } } },
     ResizeObserver: class { constructor(callback) { this.callback = callback; } observe() { this.callback(); } },
     window: { connection: {
       onStatus: callback => { publish = callback; },
@@ -1247,10 +1292,13 @@ it("keeps the Client connection setup collapsed across startup, offline recovery
       showSettings: async () => { opened++; },
       reportHeaderHeight: async height => { reportedHeight = height; },
       status: async () => ({ address: "", state: "Disconnected", paired: false, revision: 0 }),
-      connect: async (target, code) => {
-        calls.push({ target, code });
-        return { address, state: "Connecting", paired: true, revision: 1 };
+      discover: async () => [{ name: "Stafford", address }],
+      connect: async target => {
+        calls.push({ target });
+        return connections++ ? { address, state: "Connecting", paired: true, revision: 3, settingsOpen: true }
+          : { pairing: "pending", code: "123456" };
       },
+      pairingStatus: async () => ({ pairing: "approved", address, state: "Connecting", paired: true, revision: 1 }),
       forget: async () => ({ address: "", state: "Disconnected", paired: false, revision: 6 }),
       openSync: async () => { calls.push("sync"); },
       onUpdate() {}, updateStatus: async () => ({ phase: "idle" }),
@@ -1264,12 +1312,14 @@ it("keeps the Client connection setup collapsed across startup, offline recovery
   assert.equal(node("dashboard-connection-card").dataset.online, "false");
   assert.equal(node("dashboard-connection-status").textContent, "Disconnected");
   assert.equal(node("server-form").hidden, false);
-  assert.equal(node("pairing").hidden, false);
-  node("server").value = "192.168.1.4";
-  node("access-code").value = "first-pairing-code";
+  assert.equal(node("pairing").hidden, true);
+  node("schedulers").value = address;
+  node("schedulers").change();
   await submit();
-  assert.equal(calls[0].code, "first-pairing-code");
-  assert.equal(node("access-code").value, "");
+  assert.equal(calls[0].target, address);
+  assert.equal(node("pairing-code").textContent, "123456");
+  assert.equal(node("pairing").hidden, false);
+  await pollPairing();
   assert.equal(node("server-form").hidden, true);
 
   publish({ address, state: "Reconnecting", paired: true, revision: 2 });
@@ -1304,17 +1354,17 @@ it("keeps the Client connection setup collapsed across startup, offline recovery
   node("open-sync").click();
   assert.equal(calls.at(-1), "sync");
   await submit();
-  assert.equal(calls.at(-1).code, "");
+  assert.equal(calls.at(-1).target, "192.168.1.4");
   modal.cancel({ preventDefault() {} });
   modal.click({ target: modal });
   assert.equal(returned, 3);
   node("server").value = "192.168.1.44";
   node("server").input();
-  assert.equal(node("pairing").hidden, false);
+  assert.equal(node("connect").textContent, "Request Pairing");
 
   publish({ address, state: "Disconnected", paired: false, revision: 4 });
   assert.equal(node("server-form").hidden, false);
-  assert.equal(node("pairing").hidden, false);
+  assert.equal(node("pairing").hidden, true);
   publish({ address, state: "Reconnecting", paired: false, storageUnavailable: true, revision: 5 });
   assert.equal(node("server-form").hidden, true);
   node("toggle-settings").click();
@@ -1322,7 +1372,7 @@ it("keeps the Client connection setup collapsed across startup, offline recovery
   await node("forget").click();
   assert.equal(node("server").value, "");
   assert.equal(node("dashboard-connection-status").textContent, "Disconnected");
-  assert.equal(node("pairing").hidden, false);
+  assert.equal(node("pairing").hidden, true);
 });
 
 it("restores the desktop Client pairing at startup and retains it on rejection until Forget Server", async () => {
@@ -1418,11 +1468,15 @@ it("restores the desktop Client pairing at startup and retains it on rejection u
         if (url.endsWith(".getStatus")) {
           assert.equal(options.headers.Authorization, "Pairing " + token);
           assert.equal(options.redirect, "error");
-          return new Response(null, { status: confirmationStatus });
+          return Response.json({ revoked: confirmationStatus === 401 }, { status: confirmationStatus });
         }
-        pairingRequests++;
-        assert.equal(options.headers.Authorization, "Bearer " + "b".repeat(43));
-        return Response.json({ token }, { status: 201 });
+        assert.match(options.headers.Authorization, /^Request [A-Za-z0-9_-]{43}$/);
+        if (url.endsWith(".request")) {
+          pairingRequests++;
+          return Response.json({ code: "123456" }, { status: 201 });
+        }
+        assert.ok(url.endsWith(".claim"));
+        return Response.json({ status: "approved", token });
       },
     });
     await start();
@@ -1455,7 +1509,10 @@ it("restores the desktop Client pairing at startup and retains it on rejection u
   first.invoke("remote:close-connection-settings");
   assert.equal(first.snapshot().settingsOpen, false);
   first.invoke("remote:header-height", 152);
-  const paired = await first.invoke("remote:connect", origin, "b".repeat(43));
+  const pending = await first.invoke("remote:connect", origin);
+  assert.equal(pending.code, "123456");
+  assert.equal(first.snapshot().paired, false);
+  const paired = await first.invoke("remote:pairing-status");
   assert.equal(paired.state, "Connecting");
   assert.equal(JSON.stringify(paired).includes(token), false);
   assert.equal(first.visible(), false);
@@ -1521,9 +1578,9 @@ it("restores the desktop Client pairing at startup and retains it on rejection u
   assert.equal(restarted.snapshot().paired, false);
   assert.equal(restarted.snapshot().state, "Disconnected");
   assert.equal(saved.token, token);
-  assert.match(restarted.snapshot().detail, /HTTP 401.*revoked/);
+  assert.match(restarted.snapshot().detail, /Pairing revoked/);
   await new Promise(resolve => setImmediate(resolve));
-  await restarted.invoke("remote:connect", origin, "b".repeat(43));
+  await restarted.invoke("remote:connect", origin);
   const forgotten = await restarted.invoke("remote:forget");
   assert.equal(forgotten.address, "");
   assert.equal(forgotten.paired, false);

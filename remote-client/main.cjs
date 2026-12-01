@@ -1,4 +1,7 @@
 const { app, BrowserWindow, WebContentsView, ipcMain, safeStorage, session, shell } = require("electron");
+const { randomBytes } = require("node:crypto");
+const { hostname } = require("node:os");
+const { discoverSchedulers } = require("./discovery.cjs");
 const fs = require("node:fs/promises");
 const { mkdirSync, watch } = require("node:fs");
 const path = require("node:path");
@@ -203,56 +206,97 @@ ipcMain.handle("remote:close-connection-settings", event => {
   if (dashboardReady) dashboard.webContents.focus();
 });
 
-ipcMain.handle("remote:connect", async (event, value, code) => {
+let pairingRequestInProgress;
+let discovery;
+ipcMain.handle("remote:discover", event => {
+  trustedSettings(event);
+  discovery ??= discoverSchedulers().finally(() => { discovery = undefined; });
+  return discovery;
+});
+
+ipcMain.handle("remote:connect", async (event, value) => {
   trustedSettings(event);
   if (saving) return { error: "A connection is already being configured." };
+  pairingRequestInProgress = undefined;
   saving = true;
   try {
     let next;
     try { next = serverOrigin(value); } catch (error) { return { error: error.message }; }
-    if (next === address && pairToken && !code) {
+    if (next === address && pairToken) {
       connectDashboard(address, pairToken);
       return snapshot();
     }
-    if (next === address && storageUnavailable) return { error: "Windows secure storage is unavailable. Saved pairing retained." };
-    if (!isPairingToken(code)) return { error: "Enter the access code shown in Admin LAN Remote settings." };
-    if (!await safeStorage.isAsyncEncryptionAvailable()) return { error: "Windows secure storage is unavailable." };
-    const oldAddress = address;
-    const oldToken = pairToken;
-    let token;
+    if (!await safeStorage.isAsyncEncryptionAvailable()) return { error: "Windows secure storage is unavailable. Saved pairing retained." };
+    const key = randomBytes(32).toString("base64url");
+    const name = hostname().replace(/[^ -~]/g, "").trim().slice(0, 64) || productName;
+    let response;
     try {
-      const response = await pairingRequest(next, "create", "Bearer " + code);
-      if (response.status === 401) return { error: "Scheduler rejected the access code." };
-      if (response.status === 404) return { error: "Scheduler does not expose the pairing endpoint." };
-      if (response.status === 409) return { error: "Scheduler has reached its pairing limit." };
-      if (response.status !== 201) return { error: connectionError(next, response.status) };
-      token = (await response.json()).token;
-      if (!isPairingToken(token)) return { error: "Scheduler returned an invalid pairing response." };
-    } catch (error) {
-      return { error: connectionError(next, error) };
+      response = await schedulerRequest(next, "/api/pairing.request", "POST", "Request " + key, 5000, { "X-TWC-Client": name });
+    } catch {
+      return { error: "Scheduler unreachable. Check its address and LAN Remote settings." };
     }
+    if (response.status === 404) return { error: "This Scheduler version does not support approval-based pairing." };
+    if (response.status !== 201) return { error: connectionError(next, response.status) };
+    const { code } = await response.json().catch(() => ({}));
+    if (typeof code !== "string" || !/^\d{6}$/.test(code)) return { error: "Scheduler returned an invalid pairing code." };
+    pairingRequestInProgress = { next, key, deadline: Date.now() + 120_000 };
+    return { pairing: "pending", code };
+  } catch (error) {
+    return { error: "Could not start secure pairing on this Client." };
+  } finally {
+    saving = false;
+  }
+});
+
+ipcMain.handle("remote:pairing-status", async event => {
+  trustedSettings(event);
+  const request = pairingRequestInProgress;
+  if (!request) return { error: "No pairing request is active. Start a new request." };
+  if (saving) return { pairing: "pending" };
+  if (Date.now() >= request.deadline) {
+    pairingRequestInProgress = undefined;
+    return { error: "Pairing code expired. Start a new pairing request." };
+  }
+  saving = true;
+  try {
+    const { next, key } = request;
+    let result;
+    try {
+      const response = await pairingRequest(next, "claim", "Request " + key);
+      if (response.status === 429) return { pairing: "pending" };
+      result = response.ok ? await response.json() : { status: "authentication-failed" };
+    } catch {
+      return { pairing: "pending", message: "Scheduler unreachable. Waiting for it to come back online." };
+    }
+    if (result.status === "pending") return { pairing: "pending" };
+    pairingRequestInProgress = undefined;
+    if (result.status === "expired") return { error: "Pairing code expired. Start a new pairing request." };
+    if (result.status === "rejected") return { error: "Pairing rejected by the Scheduler Admin." };
+    if (result.status === "limit") return { error: "Scheduler has reached its pairing limit." };
+    const { token } = result;
+    if (result.status !== "approved" || !isPairingToken(token)) return { error: "Pairing authentication failed." };
     try {
       await savePairing(preferencesPath(), next, token, safeStorage);
     } catch {
       revokePairing(next, token);
       return { error: "Could not save the pairing in Windows secure storage." };
     }
-    revokePairing(oldAddress, oldToken);
+    revokePairing(address, pairToken);
     address = next;
     pairToken = token;
     storageUnavailable = false;
     if (window && !window.isDestroyed()) connectDashboard(next, token);
-    return snapshot();
+    return { ...snapshot(), pairing: "approved" };
   } finally {
     saving = false;
   }
 });
 
-async function schedulerRequest(origin, endpoint, method, authorization, timeout) {
+async function schedulerRequest(origin, endpoint, method, authorization, timeout, headers = {}) {
   connectionLog(origin, `${method} ${endpoint} (timeout ${timeout} ms)`);
   try {
     const response = await fetch(origin + endpoint, {
-      method, headers: { Authorization: authorization }, redirect: "error", signal: AbortSignal.timeout(timeout),
+      method, headers: { ...headers, Authorization: authorization }, redirect: "error", signal: AbortSignal.timeout(timeout),
     });
     connectionLog(origin, `${method} ${endpoint} HTTP ${response.status}`);
     return response;
@@ -276,6 +320,7 @@ ipcMain.handle("remote:forget", async event => {
   saving = true;
   try {
     await fs.rm(preferencesPath(), { force: true });
+    pairingRequestInProgress = undefined;
     const previous = { address, token: pairToken };
     closeDashboard();
     address = "";
@@ -284,7 +329,7 @@ ipcMain.handle("remote:forget", async event => {
     clientAudio.connect("", "");
     configurationSync.connect("", "");
     revokePairing(previous.address, previous.token);
-    showState("Disconnected", "Server forgotten. Enter its address and access code to pair again.");
+    showState("Disconnected", "Scheduler forgotten. Select a Scheduler to pair again.");
     return snapshot();
   } catch {
     return { error: "Could not remove the saved pairing." };
@@ -407,7 +452,8 @@ function connectDashboard(origin, token, attempt = 0) {
     clearTimeout(connectDeadline);
     try {
       const response = await schedulerRequest(origin, statusPath, "GET", "Pairing " + token, 8000);
-      void response.body?.cancel().catch(() => {});
+      const failure = response.status === 401 ? await response.json().catch(() => null) : null;
+      if (response.status !== 401) void response.body?.cancel().catch(() => {});
       if (dashboard !== view || pairToken !== token || state === "Connected" && acceptedReason === timeoutReason) return;
       if (response.status !== 401) {
         retryConnection(response.ok ? acceptedReason
@@ -419,7 +465,8 @@ function connectDashboard(origin, token, attempt = 0) {
       configurationSync.connect("", "");
       closeDashboard();
       connectionLog(origin, "Pairing rejected (HTTP 401). Saved encrypted pairing retained.");
-      showState("Disconnected", "Scheduler rejected the saved pairing (HTTP 401). It may have expired or been revoked. Enter a new access code.");
+      showState("Disconnected", failure?.revoked ? "Pairing revoked by the Scheduler Admin. Pair again in Connection Settings."
+        : "Scheduler authentication failed. Pair again in Connection Settings.");
     } catch (error) {
       retryConnection(connectionError(origin, error));
     } finally {
@@ -494,7 +541,7 @@ async function start() {
   await restoreSavedPairing().catch(() => {});
   if (storageUnavailable) showState("Reconnecting", "Windows secure storage is unavailable. Saved pairing retained.");
   else if (!pairToken) showState("Disconnected", savedPairingInvalid
-    ? "Windows secure storage could not read the saved pairing. Enter an access code to replace it or use Forget Server." : "");
+    ? "Windows secure storage could not read the saved pairing. Pair again or use Forget Scheduler." : "");
   window = new BrowserWindow({
     title: productName,
     width: 1000,
@@ -540,7 +587,7 @@ async function start() {
       storageUnavailable = false;
       pairToken = saved.token;
       if (pairToken) connectDashboard(address, pairToken, 1);
-      else showState("Disconnected", "Saved pairing is invalid. Enter a new access code.");
+      else showState("Disconnected", "Saved pairing is invalid. Pair again in Connection Settings.");
     } catch {
       // Keep the setup collapsed while Windows secure storage is temporarily unavailable.
     } finally { saving = false; }

@@ -466,6 +466,67 @@ describe('LAN Spotify remote', () => {
     assert.equal((await call('playback.getStatus', expiring)).status, 401);
   });
 
+  it('approves, rejects and expires one-time Client requests over the existing LAN API', async t => {
+    if (!findLanNetwork()) return t.skip('No private IPv4 interface available');
+    const folder = await mkdtemp(path.join(os.tmpdir(), 'twc-client-approval-'));
+    let now = Date.now();
+    const pairings = new LanPairings(() => path.join(folder, 'pairings.json'), () => now);
+    const remote = new LanRemote({
+      pairings, playback: async () => null, blocked: () => null, dashboard: async () => ({ spotify: 'connected' }),
+      control: async () => null,
+    }, 0);
+    t.after(async () => { await remote.close(); await rm(folder, { recursive: true, force: true }); });
+    await remote.configure(true);
+    const origin = remote.status().url;
+    assert.ok(origin, remote.status().error);
+    const post = (route, key) => fetch(origin + '/api/pairing.' + route, {
+      method: 'POST', headers: { Authorization: 'Request ' + key, 'X-TWC-Client': 'Front desk' },
+    });
+    const key = () => crypto.randomBytes(32).toString('base64url');
+    const claim = async value => (await post('claim', value)).json();
+    const start = async value => {
+      const response = await post('request', value);
+      assert.equal(response.status, 201);
+      const code = await response.json();
+      const { requests } = await pairings.management(true);
+      assert.equal(requests.length, 1);
+      assert.match(code.code, /^\d{6}$/);
+      assert.equal(requests[0].code, code.code);
+      assert.equal(code.expires, now + 120_000);
+      return requests[0].id;
+    };
+    const approved = key();
+    const id = await start(approved);
+    assert.equal((await claim(approved)).status, 'pending');
+    assert.equal(pairings.decide(id, true), true);
+    assert.equal(pairings.decide(id, true), false);
+    const claims = await Promise.all([claim(approved), claim(approved)]);
+    assert.deepEqual(claims.map(item => item.status).sort(), ['approved', 'expired']);
+    const { token } = claims.find(item => item.status === 'approved');
+    const other = await pairings.issue();
+    const status = credential => fetch(origin + '/api/playback.getStatus', { headers: { Authorization: 'Pairing ' + credential } });
+    assert.equal((await status(token)).status, 200);
+    const { clients } = await pairings.management(true);
+    const client = clients.find(item => item.name === 'Front desk');
+    assert.equal(client.online, true);
+    assert.equal(client.address, new URL(origin).hostname);
+    assert.equal(client.lastSeen, now);
+    await pairings.revokeId(client.id);
+    const revoked = await status(token);
+    assert.equal(revoked.status, 401);
+    assert.equal((await revoked.json()).revoked, true);
+    assert.equal((await status(other)).status, 200);
+
+    const rejected = key();
+    assert.equal(pairings.decide(await start(rejected), false), true);
+    assert.equal((await claim(rejected)).status, 'rejected');
+    const expired = key();
+    const expiredId = await start(expired);
+    now += 120_001;
+    assert.equal(pairings.decide(expiredId, true), false);
+    assert.equal((await claim(expired)).status, 'expired');
+  });
+
   it('uses the desktop icon-button classes and leaves Previous track unavailable remotely', async () => {
     const desktop = await readFile(new URL('./App.tsx', import.meta.url), 'utf8');
     const controls = [...remotePage.matchAll(/id="(remote-(?:previous|play-toggle|next))" class="([^"]+)"/g)];

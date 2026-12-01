@@ -1,4 +1,4 @@
-﻿import { useEffect, useMemo, useRef, useState } from "react";
+﻿import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Music2,
   House,
@@ -130,17 +130,78 @@ const nav: { name: Page; icon: any }[] = [
   { name: "Logs", icon: ScrollText },
   { name: "About", icon: Info },
 ];
+const settingsTabs = [
+  ["general", "General"], ["updates", "Updates"], ["spotify", "Spotify"], ["google", "Google Business"],
+  ["scheduler", "Scheduler"], ["audio", "Audio"], ["remote", "LAN Remote"],
+];
+
+function SettingsCard({ title, description, action, children }: {
+  title: string; description: string; action?: ReactNode; children: ReactNode;
+}) {
+  return <section className="panel form-panel">
+    {action ? <header className="card-heading">
+      <div><h3>{title}</h3><p>{description}</p></div>
+      {action}
+    </header> : <><h3>{title}</h3><p>{description}</p></>}
+    {children}
+  </section>;
+}
+
+function SettingsStatus({ children, tone = "neutral", live = false }: {
+  children: ReactNode; tone?: "neutral" | "success" | "pending" | "error"; live?: boolean;
+}) {
+  return <span className="settings-status" data-tone={tone} role={live ? "status" : undefined}>{children}</span>;
+}
+
+type AudioEdit = { kind: "announcement" | "advertisement"; id: string; name: string; description?: string };
+
+function AudioEditDialog({ item, onClose, onSave }: {
+  item: AudioEdit; onClose: () => void; onSave: (item: AudioEdit) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [name, setName] = useState(item.name);
+  const [description, setDescription] = useState(item.description ?? "");
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
+  return <dialog ref={dialog} className="dialog form-surface audio-edit-dialog" aria-labelledby="audio-edit-title"
+    onCancel={event => { event.preventDefault(); onClose(); }}>
+    <form onSubmit={event => {
+      event.preventDefault();
+      if (!name.trim()) return;
+      onSave({ ...item, name: name.trim(), description: description.trim() });
+    }}>
+      <div className="dialog-head">
+        <div><h2 id="audio-edit-title">Edit {item.kind}</h2><span>Update how this file appears in the audio library.</span></div>
+        <button type="button" className="subtle icon-btn" aria-label="Close editor" onClick={onClose}><X size={18} /></button>
+      </div>
+      <label className="settings-field">Name<input autoFocus required value={name} onChange={event => setName(event.target.value)} /></label>
+      {item.kind === "advertisement" && (
+        <label className="settings-field">Description<input value={description} onChange={event => setDescription(event.target.value)} /></label>
+      )}
+      <div className="dialog-actions">
+        <button type="button" className="subtle" onClick={onClose}>Cancel</button>
+        <button type="submit" className="primary" disabled={!name.trim()}>Save Changes</button>
+      </div>
+    </form>
+  </dialog>;
+}
+
 function LanRemoteSettings() {
   const [status, setStatus] = useState<Awaited<ReturnType<typeof window.twc.lanRemoteStatus>> | null>(null);
+  const [devices, setDevices] = useState<Awaited<ReturnType<typeof window.twc.lanRemoteClients>>>({ requests: [], clients: [] });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [showCode, setShowCode] = useState(false);
   useEffect(() => {
     if (busy) return;
     let active = true;
     const refresh = () => {
-      void window.twc.lanRemoteStatus().then(value => {
-        if (active) setStatus(value);
+      void Promise.all([window.twc.lanRemoteStatus(), window.twc.lanRemoteClients()]).then(([value, devices]) => {
+        if (active) { setStatus(value); setDevices(devices); }
       }).catch(() => {
         if (active) setError("Could not check LAN remote access.");
       });
@@ -151,10 +212,13 @@ function LanRemoteSettings() {
   }, [busy]);
 
   async function configure(enabled: boolean) {
+    if (!enabled && !window.confirm("Disable LAN remote access? Clients will go offline until it is enabled again.")) return;
+    setNotice("");
     setBusy(true);
     setError("");
     try {
       setStatus(await window.twc.configureLanRemote(enabled));
+      if (!enabled) setShowCode(false);
     } catch {
       setError("Could not save the LAN remote access preference.");
     } finally {
@@ -163,11 +227,13 @@ function LanRemoteSettings() {
   }
 
   async function revokePairings() {
+    if (!window.confirm("Revoke all Client pairings? Every Client will need to pair again, and the browser access code will change.")) return;
     setBusy(true);
     setError("");
     setNotice("");
     try {
       await window.twc.revokeLanPairings();
+      setShowCode(false);
       setNotice("Controller pairings revoked.");
     } catch {
       setError("Could not revoke controller pairings.");
@@ -176,31 +242,111 @@ function LanRemoteSettings() {
     }
   }
 
+  async function rotateCode() {
+    if (!window.confirm("Regenerate the browser access code? Browser controllers will need the new code.")) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const next = await window.twc.rotateLanRemoteAccessCode();
+      setStatus(next);
+      if (next.accessCode) setNotice("Browser access code regenerated.");
+    } catch {
+      setError("Could not regenerate the browser access code.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function manageClient(action: () => Promise<boolean | void>, message: string) {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await action();
+      if (result === false) setError("This pairing request has expired or was already handled.");
+      else setNotice(message);
+      setDevices(await window.twc.lanRemoteClients());
+    } catch {
+      setError("Could not update the Client pairing.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
-    <div className="panel form-panel">
-      <h3>LAN Remote</h3>
-      <p>Open the remote address in a browser on the same local network and enter the access code.</p>
-      <div className="setting-readonly">
-        <strong role="status">{status ? (status.online ? "Online" : status.enabled ? "Offline" : "Disabled") : "Checking connection"}</strong>
-        <span>LAN IP {status?.address || "unavailable"}</span>
-        {status?.url && <code>{status.url}</code>}
-      </div>
-      {status?.accessCode && (
-        <label>Access code<input readOnly value={status.accessCode} onFocus={event => event.currentTarget.select()} /></label>
-      )}
-      {notice && <p role="status">{notice}</p>}
-      {(error || status?.error) && <p role="alert">{error || status?.error}</p>}
-      <small>HTTP is unencrypted. Use a trusted private network and keep the access code private. The code changes when the remote service restarts.</small>
-      <div className="lan-remote-actions">
-        <button className="primary" type="button" disabled={busy || !status} onClick={() => void configure(!status?.online)}>
-          {status?.online ? "Disable remote access" : status?.enabled ? "Retry remote access" : "Enable remote access"}
-        </button>
-        <button className="outline" type="button" disabled={busy} onClick={() => void revokePairings()}>Revoke all controller pairings</button>
-        {status?.enabled && !status.online && (
-          <button type="button" disabled={busy} onClick={() => void configure(false)}>Disable remote access</button>
+    <>
+      <SettingsCard title="Remote Access" description="Allow Clients and browser controllers on the local network to connect to this Scheduler.">
+        <div className="settings-actions">
+          <SettingsStatus live tone={status?.online ? "success" : status?.enabled ? "pending" : "neutral"}>
+            {status ? (status.online ? "Online" : status.enabled ? "Offline" : "Disabled") : "Checking connection"}
+          </SettingsStatus>
+          <span>LAN IP {status?.address || "unavailable"}</span>
+        </div>
+        {status?.url && <div className="settings-detail-row">
+          <div><strong>Scheduler address</strong><code>{status.url}</code></div>
+          <button className="subtle" type="button" onClick={() => {
+            setError("");
+            setNotice("");
+            void window.twc.copyLanRemoteAddress().then(copied => {
+              if (copied) setNotice("Scheduler address copied.");
+              else setError("The Scheduler address is no longer available.");
+            }).catch(() => setError("Could not copy the Scheduler address."));
+          }}>Copy Address</button>
+        </div>}
+        {status?.accessCode && (
+          <details className="settings-advanced" onToggle={event => { if (!event.currentTarget.open) setShowCode(false); }}>
+            <summary>Browser access code</summary>
+            <label className="settings-field">Access code<input type={showCode ? "text" : "password"} readOnly value={status.accessCode} onFocus={event => { if (showCode) event.currentTarget.select(); }} /></label>
+            <div className="settings-actions">
+              <button className="subtle" type="button" onClick={() => setShowCode(visible => !visible)}>{showCode ? "Hide Code" : "Show Code"}</button>
+              <button className="subtle" type="button" disabled={busy} onClick={() => void rotateCode()}>Regenerate Code</button>
+            </div>
+          </details>
         )}
-      </div>
-    </div>
+        <small>HTTP is unencrypted. Anyone monitoring the network can read or replay credentials and observe traffic. Use a trusted private network and keep this service off the public internet.</small>
+        <div className="settings-actions">
+          <button className={status?.online ? "subtle" : "primary"} type="button" disabled={busy || !status} onClick={() => void configure(!status?.online)}>
+            {status?.online ? "Disable Remote Access" : status?.enabled ? "Retry Remote Access" : "Enable Remote Access"}
+          </button>
+          {status?.enabled && !status.online && <button className="subtle" type="button" disabled={busy} onClick={() => void configure(false)}>Disable Remote Access</button>}
+        </div>
+        {notice && <SettingsStatus live tone="success">{notice}</SettingsStatus>}
+        {(error || status?.error) && <p className="settings-error" role="alert">{error || status?.error}</p>}
+      </SettingsCard>
+      <SettingsCard title="Pairing Requests" description="Match the code shown in TWC Spotify Client before approving a request.">
+        {!devices.requests.length && <p>No pending requests.</p>}
+        {devices.requests.map(request => (
+          <div className="settings-detail-row" key={request.id}>
+            <div><strong>{request.name}</strong><span>{request.address} ? Code <code>{request.code}</code></span><SettingsStatus tone="pending">Pending approval</SettingsStatus></div>
+            <div className="settings-actions">
+              <button className="primary" type="button" disabled={busy} onClick={() => void manageClient(() => window.twc.decideLanPairing(request.id, true), "Pairing approved.")}>Approve</button>
+              <button className="subtle" type="button" disabled={busy} onClick={() => void manageClient(() => window.twc.decideLanPairing(request.id, false), "Pairing rejected.")}>Reject</button>
+            </div>
+          </div>
+        ))}
+      </SettingsCard>
+      <SettingsCard title="Paired Clients" description="Review recent connections and revoke access for Clients you no longer use.">
+        {!devices.clients.length && <p>No paired Clients.</p>}
+        {devices.clients.map(client => (
+          <div className="settings-detail-row" key={client.id}>
+            <div><strong>{client.name}</strong>
+              <span>{client.address || "IP unavailable"} ? Paired</span>
+              <span>Last connected {client.lastSeen ? formatLocalDateTime(client.lastSeen, { seconds: true }) : "Unknown"}</span>
+              <SettingsStatus tone={client.online ? "success" : "neutral"}>{client.online ? "Online" : "Offline"}</SettingsStatus>
+            </div>
+            <button className="danger" type="button" disabled={busy} onClick={() => {
+              if (window.confirm("Revoke pairing for " + client.name + "? This Client will need to pair again.")) {
+                void manageClient(() => window.twc.revokeLanClient(client.id), "Client pairing revoked.");
+              }
+            }}>Revoke Pairing</button>
+          </div>
+        ))}
+        <div className="settings-actions">
+          <button className="danger" type="button" disabled={busy} onClick={() => void revokePairings()}>Revoke All Client Pairings</button>
+        </div>
+      </SettingsCard>
+    </>
   );
 }
 
@@ -377,12 +523,12 @@ function RemoteControllerDownload() {
           <details><summary>Installer SHA-256</summary><code style={{ overflowWrap: "anywhere" }}>{installer.sha256}</code></details>
         </>
       ) : (
-        <p role="status">{error ? "Could not check GitHub for the installer. Reopen LAN Remote to retry." : installer === null ? "The Windows installer is not available in a published release yet." : "Checking GitHub for the latest version?"}</p>
+        <p role="status">{error ? "Could not check GitHub for the installer. Reopen LAN Remote to retry." : installer === null ? "The Windows installer is not available in a published release yet." : "Checking for the latest version…"}</p>
       )}
       <ol>
         <li>Enable LAN remote access above and keep the Scheduler running.</li>
         <li>On the other Windows computer, run the installer and open TWC Spotify Client.</li>
-        <li>Enter the Scheduler Server Address shown above and pair using the access code. TWC Spotify Client saves the pairing securely and reconnects on subsequent launches.</li>
+        <li>Select this Scheduler in the Client or enter the Scheduler address shown above. Match the pairing code in Pairing Requests and approve the Client.</li>
       </ol>
     </div>
   );
@@ -519,6 +665,7 @@ export default function App() {
     "announcements" | "advertisements"
   >("announcements");
   const [advertisementBusy, setAdvertisementBusy] = useState(false);
+  const [audioEdit, setAudioEdit] = useState<AudioEdit | null>(null);
   const [advertisementVolumeDrafts, setAdvertisementVolumeDrafts] = useState<
     Record<string, number>
   >({});
@@ -553,6 +700,7 @@ export default function App() {
   const spotifyAuthorizationPending = useRef(false);
   const weeklyCsvInput = useRef<HTMLInputElement>(null);
   const holidayCsvInput = useRef<HTMLInputElement>(null);
+  const [playlistRefreshBusy, setPlaylistRefreshBusy] = useState(false);
   const [pendingDefaultPlaylist, setPendingDefaultPlaylist] = useState<string | null>(null);
   const currentDefaultPlaylist = pendingDefaultPlaylist ?? data.settings.defaultPlaylist;
   async function setDefaultPlaylist(playlistId: string) {
@@ -1418,6 +1566,11 @@ export default function App() {
       void window.twc.log("error", `Playlist refresh failed: ${String(e)}`);
     }
   }
+  async function refreshPlaylistLibrary() {
+    setPlaylistRefreshBusy(true);
+    try { await refreshPlaylists(); }
+    finally { setPlaylistRefreshBusy(false); }
+  }
   async function audioTest() {
     try {
       const scheduler = await window.twc.schedulerStatus();
@@ -2123,7 +2276,7 @@ export default function App() {
             </>
           )}
           {page === "Schedule" && (
-            <>
+            <div className="form-surface standard-page schedule-page">
               <PageHeading
                 title="Schedule"
                 sub="Set recurring music times, quiet hours and date exceptions."
@@ -2134,15 +2287,9 @@ export default function App() {
                   </button>
                 }
               />
-              <div className="panel">
-                <div className="panel-head">
-                  <div>
-                    <b>Scheduled actions</b>
-                    <span>
-                      Schedule actions run in local PC time while this app is
-                      open and Spotify has an available device.
-                    </span>
-                  </div>
+              <SettingsCard title="Scheduled Actions"
+                description="Schedules follow this computer's local time while the app is running and a Spotify device is available."
+                action={
                   <label className="toggle-label">
                     <input
                       type="checkbox"
@@ -2153,7 +2300,7 @@ export default function App() {
                     />{" "}
                     Scheduler enabled
                   </label>
-                </div>
+                }>
                 {data.schedules.length === 0 ? (
                   <Empty
                     title="No schedules yet"
@@ -2162,8 +2309,19 @@ export default function App() {
                 ) : (
                   <div className="schedule-list">
                     {data.schedules.map((s: Schedule) => (
-                      <div className="schedule-row" key={s.id}>
-                        <div className="schedule-time">
+                      <div className="schedule-row schedule-entry" key={s.id}>
+                        <div className="schedule-name">
+                          <b>{formatSpecialHoursName(s.name)}</b>
+                          <span>
+                            {s.quiet
+                              ? "Quiet hours"
+                              : data.settings.defaultPlaylist
+                                ? defaultList?.name || "Default playlist unavailable"
+                                : s.playlistName || "No playlist assigned"}
+                          </span>
+                          {!s.enabled && <SettingsStatus>Paused</SettingsStatus>}
+                        </div>
+                        <div className="schedule-when">
                           <b>
                             {formatClockTime(s.start)} – {formatClockTime(s.end)}
                           </b>
@@ -2175,44 +2333,30 @@ export default function App() {
                                 : s.days.join("  |  ") || "No days selected"}
                           </span>
                         </div>
-                        <div className="schedule-name">
-                          <b>{formatSpecialHoursName(s.name)}</b>
-                          <span>
-                            {s.quiet
-                              ? "Quiet hours"
-                              : data.settings.defaultPlaylist
-                                ? defaultList?.name || "Default playlist unavailable"
-                                : s.playlistName || "No playlist assigned"}
-                            {s.enabled ? "" : "  |  Paused"}
-                          </span>
+                        <div className="settings-actions">
+                          <button
+                            className="subtle icon-btn"
+                            aria-label={`Edit schedule ${s.name}`}
+                            title="Edit schedule"
+                            onClick={() => setModal(s)}
+                          >
+                            <Pencil size={18} />
+                          </button>
+                          <button
+                            className="icon-btn danger"
+                            aria-label={`Delete schedule ${s.name}`}
+                            title="Delete schedule"
+                            onClick={() => removeSchedule(s)}
+                          >
+                            <Trash2 size={18} />
+                          </button>
                         </div>
-                        <button
-                          className="icon-btn"
-                          aria-label="Edit"
-                          onClick={() => setModal(s)}
-                        >
-                          <Pencil size={18} />
-                        </button>
-                        <button
-                          className="icon-btn danger"
-                          aria-label="Delete"
-                          onClick={() => removeSchedule(s)}
-                        >
-                          <Trash2 size={18} />
-                        </button>
                       </div>
                     ))}
                   </div>
                 )}
-              </div>
-              <div className="panel">
-                <div className="panel-head">
-                  <div>
-                    <b>Date exceptions</b>
-                    <span>
-                      Override the regular schedule on a specific date.
-                    </span>
-                  </div>
+              </SettingsCard>
+              <SettingsCard title="Date Exceptions" description="Override regular playback on a specific date." action={
                   <button
                     className="subtle"
                     onClick={() => setExceptionModal("new")}
@@ -2220,35 +2364,41 @@ export default function App() {
                     <Plus size={17} />
                     Add exception
                   </button>
-                </div>
+                }>
                 {data.exceptions?.length ? (
                   <div className="schedule-list">
                     {data.exceptions.map((x: any, i: number) => (
-                      <div className="schedule-row" key={i}>
-                        <b>{formatCalendarDate(x.date)}</b>
-                        <span className="grow">
-                          {x.type === "replace"
-                            ? `Replace with ${x.playlistName || playlists.find((p: any) => p.id === x.playlistId)?.name || "selected playlist"}`
-                            : "Skip scheduled playback"}
-                          {x.label ? `  |  ${x.label}` : ""}
-                        </span>
-                        <button type="button" className="icon-btn" aria-label="Edit date exception" onClick={() => setExceptionModal(i)}>
-                          <Pencil size={18} />
-                        </button>
-                        <button
-                          className="icon-btn danger"
-                          onClick={() => {
-                            if (confirm("Delete this exception?"))
-                              persist({
-                                ...data,
-                                exceptions: data.exceptions.filter(
-                                  (_: any, j: number) => i !== j,
-                                ),
-                              });
-                          }}
-                        >
-                          <Trash2 size={18} />
-                        </button>
+                      <div className="schedule-row schedule-entry exception-entry" key={i}>
+                        <div className="schedule-name">
+                          <b>{formatCalendarDate(x.date)}</b>
+                          <span>
+                            {x.type === "replace"
+                              ? `Replace with ${x.playlistName || playlists.find((p: any) => p.id === x.playlistId)?.name || "selected playlist"}`
+                              : "Skip scheduled playback"}
+                            {x.label ? `  |  ${x.label}` : ""}
+                          </span>
+                        </div>
+                        <div className="settings-actions">
+                          <button type="button" className="subtle icon-btn" aria-label="Edit date exception" title="Edit date exception" onClick={() => setExceptionModal(i)}>
+                            <Pencil size={18} />
+                          </button>
+                          <button
+                            className="icon-btn danger"
+                            aria-label="Delete date exception"
+                            title="Delete date exception"
+                            onClick={() => {
+                              if (confirm("Delete this exception?"))
+                                persist({
+                                  ...data,
+                                  exceptions: data.exceptions.filter(
+                                    (_: any, j: number) => i !== j,
+                                  ),
+                                });
+                            }}
+                          >
+                            <Trash2 size={18} />
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>
@@ -2258,51 +2408,45 @@ export default function App() {
                     text="Special dates can use a different playlist or pause scheduled music."
                   />
                 )}
-              </div>
-            </>
+              </SettingsCard>
+            </div>
           )}
           {page === "Playlists" && (
-            <>
+            <div className="form-surface standard-page playlists-page">
               <PageHeading
                 title="Playlists"
                 sub="Playlists are read from your authorized Spotify account."
                 action={
-                  <button className="primary" onClick={refreshPlaylists}>
+                  <button className="primary" disabled={playlistRefreshBusy} aria-busy={playlistRefreshBusy} onClick={refreshPlaylistLibrary}>
                     <RefreshCw size={18} />
-                    Refresh playlists
+                    {playlistRefreshBusy ? "Refreshing playlists..." : "Refresh Playlists"}
                   </button>
                 }
               />
               {!spotify.connected ? (
-                <div className="panel">
-                  <Empty
-                    title="Spotify is not connected"
-                    text="Connect your account in Settings to load your playlists."
-                  />
+                <SettingsCard title="Spotify Is Disconnected" description="Connect your account in Settings to load your playlists.">
                   <button
-                    className="primary center-button"
+                    className="subtle"
                     onClick={() => setPage("Settings")}
                   >
                     Open Settings
                   </button>
-                </div>
+                </SettingsCard>
               ) : playlists.length === 0 ? (
-                <div className="panel">
-                  <Empty
-                    title="No playlists loaded"
-                    text="Refresh to fetch your Spotify playlists."
-                  />
+                <SettingsCard title="No Playlists Loaded" description="Load playlists from your connected Spotify account.">
                   <button
-                    className="primary center-button"
-                    onClick={refreshPlaylists}
+                    className="subtle"
+                    disabled={playlistRefreshBusy}
+                    aria-busy={playlistRefreshBusy}
+                    onClick={refreshPlaylistLibrary}
                   >
-                    Load playlists
+                    {playlistRefreshBusy ? "Loading playlists..." : "Load Playlists"}
                   </button>
-                </div>
+                </SettingsCard>
               ) : (
                 <div className="playlist-grid">
                   {playlists.map((p: any) => (
-                    <div className="playlist-card" key={p.id}>
+                    <div className="panel playlist-card" key={p.id}>
                       {p.image ? (
                         <img
                           className="playlist-art"
@@ -2322,27 +2466,24 @@ export default function App() {
 
                       <div className="grow">
                         <b>{p.name}</b>
-                        <span>{p.tracks} tracks</span>
+                        <span>{Number.isFinite(p.tracks) ? `${p.tracks.toLocaleString()} ${p.tracks === 1 ? "track" : "tracks"}` : "Track count unavailable"}</span>
                       </div>
 
                       <button
-                        className={
-                          currentDefaultPlaylist === p.id
-                            ? "selected-pill"
-                            : "subtle"
-                        }
+                        className="subtle"
+                        aria-pressed={currentDefaultPlaylist === p.id}
                         disabled={pendingDefaultPlaylist !== null || currentDefaultPlaylist === p.id}
                         onClick={() => void setDefaultPlaylist(p.id)}
                       >
                         {currentDefaultPlaylist === p.id
-                          ? "Default"
-                          : "Set default"}
+                          ? "Default Playlist"
+                          : "Set Default"}
                       </button>
                     </div>
                   ))}
                 </div>
               )}
-            </>
+            </div>
           )}
           {page === "Audio Manager" && (
             <>
@@ -2351,17 +2492,25 @@ export default function App() {
                 sub="Manage scheduled announcements and advertisement audio."
               />
               <div
-                className="audio-manager-tabs"
+                className="settings-tabs"
                 role="tablist"
                 aria-label="Audio Manager sections"
+                onKeyDown={event => {
+                  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                  event.preventDefault();
+                  const next = event.key === "Home" ? "announcements" : event.key === "End" ? "advertisements"
+                    : audioManagerSection === "announcements" ? "advertisements" : "announcements";
+                  setAudioManagerSection(next);
+                  document.getElementById("audio-tab-" + next)?.focus();
+                }}
               >
                 <button
                   type="button"
                   role="tab"
+                  id="audio-tab-announcements"
+                  aria-controls="audio-panel-announcements"
                   aria-selected={audioManagerSection === "announcements"}
-                  className={
-                    audioManagerSection === "announcements" ? "active" : ""
-                  }
+                  tabIndex={audioManagerSection === "announcements" ? 0 : -1}
                   onClick={() => setAudioManagerSection("announcements")}
                 >
                   Announcements
@@ -2369,24 +2518,23 @@ export default function App() {
                 <button
                   type="button"
                   role="tab"
+                  id="audio-tab-advertisements"
+                  aria-controls="audio-panel-advertisements"
                   aria-selected={audioManagerSection === "advertisements"}
-                  className={
-                    audioManagerSection === "advertisements" ? "active" : ""
-                  }
+                  tabIndex={audioManagerSection === "advertisements" ? 0 : -1}
                   onClick={() => setAudioManagerSection("advertisements")}
                 >
                   Advertisements
                 </button>
               </div>
               {audioManagerSection === "announcements" && (
-                <>
-                  <PageHeading
-                    title="Announcements"
-                    sub="Import and schedule local audio announcements."
+                <div className="form-surface audio-manager-panel" id="audio-panel-announcements" role="tabpanel" aria-labelledby="audio-tab-announcements">
+                  <SettingsCard title="Announcement Library" description="Import audio files and test how announcements will sound on this computer."
                     action={
                       <button
                         className="primary"
                         disabled={announcementBusy}
+                        aria-busy={announcementBusy}
                         onClick={async () => {
                           setAnnouncementBusy(true);
                           try {
@@ -2408,137 +2556,134 @@ export default function App() {
                         }}
                       >
                         <Plus size={18} />
-                        Import audio
+                        {announcementBusy ? "Importing audio..." : "Import Audio"}
                       </button>
                     }
-                  />
-                  <div className="panel">
-                    <h3>Announcement library</h3>
+                  >
+                    {announcementBusy && <SettingsStatus live tone="pending">Audio import in progress</SettingsStatus>}
                     {(data.announcements || []).length ? (
                       <div className="schedule-list">
                         {data.announcements.map((a: any) => (
-                          <div className="schedule-row" key={a.id}>
-                            <div className="schedule-name">
+                          <div className="audio-library-item" key={a.id}>
+                            <div className="audio-file-info">
                               <b>{a.name}</b>
                               <span>
                                 {announcementDurations[a.id]
                                   ? `${Math.floor(announcementDurations[a.id] / 60)}:${String(Math.floor(announcementDurations[a.id] % 60)).padStart(2, "0")}`
                                   : "Duration unavailable"}
                               </span>
-                              <label>
-                                Volume{" "}
-                                {announcementVolumeDrafts[a.id] ??
-                                  a.volume ??
-                                  100}
-                                %
-                                <input
-                                  aria-label={`${a.name} announcement volume`}
-                                  type="range"
-                                  min="0"
-                                  max="100"
-                                  value={
-                                    announcementVolumeDrafts[a.id] ??
-                                    a.volume ??
-                                    100
-                                  }
-                                  onChange={(e) => {
-                                    const volume = Number(e.target.value);
-                                    setAnnouncementVolumeDrafts((current) => ({
-                                      ...current,
-                                      [a.id]: volume,
-                                    }));
-                                    if (
-                                      activeAnnouncementModeRef.current ===
-                                        "test" &&
-                                      activeAnnouncementIdRef.current ===
-                                        a.id &&
-                                      activeAnnouncementAudioRef.current
-                                    )
-                                      activeAnnouncementAudioRef.current.volume =
-                                        volume / 100;
-                                  }}
-                                  onPointerUp={(e) =>
-                                    void updateAnnouncement(a.id, {
-                                      volume: Number(e.currentTarget.value),
-                                    })
-                                  }
-                                  onKeyUp={(e) =>
-                                    void updateAnnouncement(a.id, {
-                                      volume: Number(e.currentTarget.value),
-                                    })
-                                  }
-                                />
-                              </label>
+                              {activeTestAnnouncementId === a.id && (
+                                <SettingsStatus live tone={announcementAudio ? "success" : "pending"}>{announcementAudio ? "Test active" : "Preparing test..."}</SettingsStatus>
+                              )}
                             </div>
-                            <label className="toggle-label">
+                            <label className="audio-volume">
+                              <span>Volume{" "}
+                              {announcementVolumeDrafts[a.id] ??
+                                a.volume ??
+                                100}
+                              %</span>
                               <input
-                                type="checkbox"
-                                checked={a.enabled}
-                                onChange={(e) =>
+                                aria-label={`${a.name} announcement volume`}
+                                type="range"
+                                min="0"
+                                max="100"
+                                value={
+                                  announcementVolumeDrafts[a.id] ??
+                                  a.volume ??
+                                  100
+                                }
+                                onChange={(e) => {
+                                  const volume = Number(e.target.value);
+                                  setAnnouncementVolumeDrafts((current) => ({
+                                    ...current,
+                                    [a.id]: volume,
+                                  }));
+                                  if (
+                                    activeAnnouncementModeRef.current ===
+                                      "test" &&
+                                    activeAnnouncementIdRef.current ===
+                                      a.id &&
+                                    activeAnnouncementAudioRef.current
+                                  )
+                                    activeAnnouncementAudioRef.current.volume =
+                                      volume / 100;
+                                }}
+                                onPointerUp={(e) =>
                                   void updateAnnouncement(a.id, {
-                                    enabled: e.target.checked,
+                                    volume: Number(e.currentTarget.value),
+                                  })
+                                }
+                                onKeyUp={(e) =>
+                                  void updateAnnouncement(a.id, {
+                                    volume: Number(e.currentTarget.value),
                                   })
                                 }
                               />
-                              Enabled
                             </label>
-                            <button
-                              className="icon-btn"
-                              aria-label="Edit announcement name"
-                              onClick={() => {
-                                const name = window.prompt(
-                                  "Announcement name",
-                                  a.name,
-                                );
-                                if (name?.trim())
-                                  void updateAnnouncement(a.id, {
-                                    name: name.trim(),
-                                  });
-                              }}
-                            >
-                              <Pencil size={17} />
-                            </button>
-                            {activeTestAnnouncementId === a.id ? (
+                            <div className="settings-actions audio-row-actions">
+                              <label className="toggle-label">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Enable ${a.name}`}
+                                  checked={a.enabled}
+                                  onChange={(e) =>
+                                    void updateAnnouncement(a.id, {
+                                      enabled: e.target.checked,
+                                    })
+                                  }
+                                />
+                                Enabled
+                              </label>
                               <button
-                                className="subtle"
-                                onClick={stopTestAnnouncement}
+                                className="subtle icon-btn"
+                                aria-label="Edit announcement"
+                                title="Edit announcement"
+                                onClick={() => setAudioEdit({ kind: "announcement", id: a.id, name: a.name })}
                               >
-                                Stop Test
+                                <Pencil size={17} />
                               </button>
-                            ) : (
+                              {activeTestAnnouncementId === a.id ? (
+                                <button
+                                  className="subtle"
+                                  onClick={stopTestAnnouncement}
+                                >
+                                  Stop Test
+                                </button>
+                              ) : (
+                                <button
+                                  className="subtle"
+                                  onClick={() => void playAnnouncement(a.id)}
+                                >
+                                  <Play size={16} />
+                                  Test Announcement
+                                </button>
+                              )}
                               <button
-                                className="subtle"
-                                onClick={() => void playAnnouncement(a.id)}
+                                className="danger icon-btn"
+                                title="Delete audio file"
+                                aria-label="Delete announcement"
+                                onClick={async () => {
+                                  if (!confirm(`Delete ${a.name}?`)) return;
+                                  try {
+                                    await window.twc.announcementsDeleteFile(
+                                      a.id,
+                                    );
+                                    await persist({
+                                      ...data,
+                                      announcements: data.announcements.filter(
+                                        (x: any) => x.id !== a.id,
+                                      ),
+                                      announcementSchedules:
+                                        data.announcementSchedules,
+                                    });
+                                  } catch (e) {
+                                    notify(String(e));
+                                  }
+                                }}
                               >
-                                {" "}
-                                <Play size={16} />
-                                Test Announcement
+                                <Trash2 />
                               </button>
-                            )}
-                            <button
-                              className="icon-btn"
-                              aria-label="Delete announcement"
-                              onClick={async () => {
-                                if (!confirm(`Delete ${a.name}?`)) return;
-                                try {
-                                  await window.twc.announcementsDeleteFile(
-                                    a.id,
-                                  );
-                                  await persist({
-                                    ...data,
-                                    announcements: data.announcements.filter(
-                                      (x: any) => x.id !== a.id,
-                                    ),
-                                    announcementSchedules:
-                                      data.announcementSchedules,
-                                  });
-                                } catch (e) {
-                                  notify(String(e));
-                                }
-                              }}
-                            >
-                              <Trash2 />
-                            </button>
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -2548,13 +2693,9 @@ export default function App() {
                         text="Import MP3 or WAV audio to get started."
                       />
                     )}
-                  </div>
-                  <div className="panel form-panel">
-                    <h3>
-                      {announcementScheduleForm.id
-                        ? "Edit announcement schedule"
-                        : "Create announcement schedule"}
-                    </h3>
+                  </SettingsCard>
+                  <SettingsCard title={announcementScheduleForm.id ? "Edit announcement schedule" : "Create announcement schedule"}
+                    description="Choose audio and set weekly playback times or a specific date.">
                     <label>
                       Schedule name
                       <input
@@ -2772,65 +2913,46 @@ export default function App() {
                       />
                       Enabled
                     </label>
-                    <button
-                      className="primary"
-                      onClick={() => {
-                        const issue = announcementScheduleForm.date === ""
-                          ? "Enter a valid announcement date as DD/MM/YYYY."
-                          : validateAnnouncementSchedule(announcementScheduleForm);
-                        if (issue) {
-                          notify(issue);
-                          return;
-                        }
-                        const conflict =
-                          !announcementScheduleForm.date &&
-                          (data.announcementSchedules || []).find(
-                            (x: any) =>
-                              !x.date &&
-                              x.id !== announcementScheduleForm.id &&
-                              x.enabled &&
-                              announcementScheduleForm.enabled &&
-                              schedulesConflict(x, announcementScheduleForm),
-                          );
-                        if (conflict) {
-                          notify(
-                            `This overlaps "${conflict.name}". Announcement schedules cannot overlap.`,
-                          );
-                          return;
-                        }
-                        const value = {
-                          ...announcementScheduleForm,
-                          id:
-                            announcementScheduleForm.id || crypto.randomUUID(),
-                          name: announcementScheduleForm.name.trim(),
-                        };
-                        void persist({
-                          ...data,
-                          announcementSchedules: saveAnnouncementSchedule(
-                            data.announcementSchedules || [],
-                            value,
-                          ),
-                        });
-                        setAnnouncementScheduleForm({
-                          id: "",
-                          name: "",
-                          days: [],
-                          start: "09:00",
-                          end: "17:00",
-                          firstAnnouncementId: "",
-                          secondAnnouncementId: "",
-                          enabled: true,
-                        });
-                      }}
-                    >
-                      {announcementScheduleForm.id
-                        ? "Save changes"
-                        : "Create schedule"}
-                    </button>
-                    {announcementScheduleForm.id && (
+                    <div className="settings-actions">
                       <button
-                        className="subtle schedule-cancel"
-                        onClick={() =>
+                        className="primary"
+                        onClick={() => {
+                          const issue = announcementScheduleForm.date === ""
+                            ? "Enter a valid announcement date as DD/MM/YYYY."
+                            : validateAnnouncementSchedule(announcementScheduleForm);
+                          if (issue) {
+                            notify(issue);
+                            return;
+                          }
+                          const conflict =
+                            !announcementScheduleForm.date &&
+                            (data.announcementSchedules || []).find(
+                              (x: any) =>
+                                !x.date &&
+                                x.id !== announcementScheduleForm.id &&
+                                x.enabled &&
+                                announcementScheduleForm.enabled &&
+                                schedulesConflict(x, announcementScheduleForm),
+                            );
+                          if (conflict) {
+                            notify(
+                              `This overlaps "${conflict.name}". Announcement schedules cannot overlap.`,
+                            );
+                            return;
+                          }
+                          const value = {
+                            ...announcementScheduleForm,
+                            id:
+                              announcementScheduleForm.id || crypto.randomUUID(),
+                            name: announcementScheduleForm.name.trim(),
+                          };
+                          void persist({
+                            ...data,
+                            announcementSchedules: saveAnnouncementSchedule(
+                              data.announcementSchedules || [],
+                              value,
+                            ),
+                          });
                           setAnnouncementScheduleForm({
                             id: "",
                             name: "",
@@ -2840,16 +2962,36 @@ export default function App() {
                             firstAnnouncementId: "",
                             secondAnnouncementId: "",
                             enabled: true,
-                          })
-                        }
+                          });
+                        }}
                       >
-                        Cancel edit
+                        {announcementScheduleForm.id
+                          ? "Save changes"
+                          : "Create schedule"}
                       </button>
-                    )}
-                  </div>
-                  <div className="panel">
-                    <h3>Announcement schedules</h3>
-                    <p role="status" aria-live="polite">
+                      {announcementScheduleForm.id && (
+                        <button
+                          className="subtle"
+                          onClick={() =>
+                            setAnnouncementScheduleForm({
+                              id: "",
+                              name: "",
+                              days: [],
+                              start: "09:00",
+                              end: "17:00",
+                              firstAnnouncementId: "",
+                              secondAnnouncementId: "",
+                              enabled: true,
+                            })
+                          }
+                        >
+                          Cancel edit
+                        </button>
+                      )}
+                    </div>
+                  </SettingsCard>
+                  <SettingsCard title="Announcement schedules" description="Enable, edit, or delete saved announcement schedules.">
+                    <SettingsStatus live tone={announcementServiceStatus.error ? "error" : announcementServiceStatus.active || announcementServiceStatus.running ? "success" : "pending"}>
                       {announcementServiceStatus.error
                         ? `Announcement service issue: ${announcementServiceStatus.error}`
                         : announcementServiceStatus.active
@@ -2859,7 +3001,7 @@ export default function App() {
                             : announcementServiceStatus.running
                               ? "Announcement service is running."
                               : "Announcement service is starting."}
-                    </p>
+                    </SettingsStatus>
                     {(data.announcementSchedules || []).map((s: any) => {
                       const first = (data.announcements || []).find(
                         (a: any) =>
@@ -2869,7 +3011,7 @@ export default function App() {
                         (a: any) => a.id === s.secondAnnouncementId,
                       );
                       return (
-                        <div className="schedule-row" key={s.id}>
+                        <div className="schedule-row audio-schedule-row" key={s.id}>
                           <div className="schedule-name">
                             <b>{s.name}</b>
                             <span>
@@ -2897,7 +3039,7 @@ export default function App() {
                             {s.enabled ? "Enabled" : "Disabled"}
                           </label>
                           <button
-                            className="icon-btn"
+                            className="subtle icon-btn"
                             aria-label="Edit schedule"
                             onClick={() =>
                               setAnnouncementScheduleForm({
@@ -2909,9 +3051,10 @@ export default function App() {
                             <Pencil />
                           </button>
                           <button
-                            className="icon-btn"
+                            className="danger icon-btn"
                             aria-label="Delete schedule"
-                            onClick={() =>
+                            onClick={() => {
+                              if (!window.confirm(`Delete ${s.name}?`)) return;
                               void persist({
                                 ...data,
                                 announcementSchedules:
@@ -2919,8 +3062,8 @@ export default function App() {
                                     data.announcementSchedules,
                                     s.id,
                                   ),
-                              })
-                            }
+                              });
+                            }}
                           >
                             <Trash2 />
                           </button>
@@ -2933,16 +3076,15 @@ export default function App() {
                         text="Create a weekly or specific-date announcement schedule."
                       />
                     )}
-                  </div>
-                  <div className="panel">
-                    <h3>Upcoming scheduled announcements</h3>
+                  </SettingsCard>
+                  <SettingsCard title="Upcoming scheduled announcements" description="See the next enabled announcement events.">
                     {upcomingAnnouncementOccurrences(
                       data.announcementSchedules || [],
                       data.announcements || [],
                       localNow,
                     ).map((event: any) => (
                       <div
-                        className="schedule-row"
+                        className="schedule-row audio-schedule-row"
                         key={`${event.scheduleId}:${event.boundary}:${event.date}`}
                       >
                         <div className="schedule-name">
@@ -2971,18 +3113,17 @@ export default function App() {
                         text="Enabled announcement events will appear here."
                       />
                     )}
-                  </div>
-                </>
+                  </SettingsCard>
+                </div>
               )}
               {audioManagerSection === "advertisements" && (
-                <>
-                  <PageHeading
-                    title="Advertisements"
-                    sub="Manage and preview local advertisement audio."
+                <div className="form-surface audio-manager-panel" id="audio-panel-advertisements" role="tabpanel" aria-labelledby="audio-tab-advertisements">
+                  <SettingsCard title="Advertisement Library" description="Import audio files and test how advertisements will sound on this computer."
                     action={
                       <button
                         className="primary"
                         disabled={advertisementBusy}
+                        aria-busy={advertisementBusy}
                         onClick={async () => {
                           setAdvertisementBusy(true);
                           try {
@@ -3004,17 +3145,16 @@ export default function App() {
                         }}
                       >
                         <Plus size={18} />
-                        Import audio
+                        {advertisementBusy ? "Importing audio..." : "Import Audio"}
                       </button>
                     }
-                  />
-                  <div className="panel">
-                    <h3>Advertisement library</h3> 
+                  >
+                    {advertisementBusy && <SettingsStatus live tone="pending">Audio import in progress</SettingsStatus>}
                     {(data.advertisements || []).length ? (
                       <div className="schedule-list">
                         {data.advertisements.map((item: any) => (
-                          <div className="schedule-row" key={item.id}>
-                            <div className="schedule-name">
+                          <div className="audio-library-item" key={item.id}>
+                            <div className="audio-file-info">
                               <b>{item.name}</b>
                               <span>
                                 {item.description || "No description"} ·{" "}
@@ -3022,120 +3162,113 @@ export default function App() {
                                   ? `${Math.floor(advertisementDurations[item.id] / 60)}:${String(Math.floor(advertisementDurations[item.id] % 60)).padStart(2, "0")}`
                                   : "Duration unavailable"}
                               </span>
-                              <label>
-                                Volume{" "}
-                                {advertisementVolumeDrafts[item.id] ??
-                                  item.volume ??
-                                  100}
-                                %
-                                <input
-                                  aria-label={`${item.name} advertisement volume`}
-                                  type="range"
-                                  min="0"
-                                  max="100"
-                                  value={
-                                    advertisementVolumeDrafts[item.id] ??
-                                    item.volume ??
-                                    100
-                                  }
-                                  onChange={(e) => {
-                                    const volume = Number(e.target.value);
-                                    setAdvertisementVolumeDrafts((current) => ({
-                                      ...current,
-                                      [item.id]: volume,
-                                    }));
-                                    if (
-                                      activeTestAdvertisementId === item.id &&
-                                      advertisementAudioRef.current
-                                    )
-                                      advertisementAudioRef.current.volume =
-                                        volume / 100;
-                                  }}
-                                  onPointerUp={(e) =>
-                                    void updateAdvertisement(item.id, {
-                                      volume: Number(e.currentTarget.value),
-                                    })
-                                  }
-                                  onKeyUp={(e) =>
-                                    void updateAdvertisement(item.id, {
-                                      volume: Number(e.currentTarget.value),
-                                    })
-                                  }
-                                />
-                              </label>
+                              {activeTestAdvertisementId === item.id && (
+                                <SettingsStatus live tone="success">Test active</SettingsStatus>
+                              )}
                             </div>
-                            <label className="toggle-label">
+                            <label className="audio-volume">
+                              <span>Volume{" "}
+                              {advertisementVolumeDrafts[item.id] ??
+                                item.volume ??
+                                100}
+                              %</span>
                               <input
-                                type="checkbox"
-                                checked={item.enabled}
-                                onChange={(e) =>
+                                aria-label={`${item.name} advertisement volume`}
+                                type="range"
+                                min="0"
+                                max="100"
+                                value={
+                                  advertisementVolumeDrafts[item.id] ??
+                                  item.volume ??
+                                  100
+                                }
+                                onChange={(e) => {
+                                  const volume = Number(e.target.value);
+                                  setAdvertisementVolumeDrafts((current) => ({
+                                    ...current,
+                                    [item.id]: volume,
+                                  }));
+                                  if (
+                                    activeTestAdvertisementId === item.id &&
+                                    advertisementAudioRef.current
+                                  )
+                                    advertisementAudioRef.current.volume =
+                                      volume / 100;
+                                }}
+                                onPointerUp={(e) =>
                                   void updateAdvertisement(item.id, {
-                                    enabled: e.target.checked,
+                                    volume: Number(e.currentTarget.value),
+                                  })
+                                }
+                                onKeyUp={(e) =>
+                                  void updateAdvertisement(item.id, {
+                                    volume: Number(e.currentTarget.value),
                                   })
                                 }
                               />
-                              Enabled
                             </label>
-                            <button
-                              className="icon-btn"
-                              aria-label="Edit advertisement"
-                              onClick={() => {
-                                const name = window.prompt(
-                                  "Advertisement name",
-                                  item.name,
-                                );
-                                if (!name?.trim()) return;
-                                const description = window.prompt(
-                                  "Advertisement description",
-                                  item.description || "",
-                                );
-                                if (description !== null)
-                                  void updateAdvertisement(item.id, {
-                                    name: name.trim(),
-                                    description: description.trim(),
-                                  });
-                              }}
-                            >
-                              <Pencil size={17} />
-                            </button>
-                            {activeTestAdvertisementId === item.id ? (
+                            <div className="settings-actions audio-row-actions">
+                              <label className="toggle-label">
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Enable ${item.name}`}
+                                  checked={item.enabled}
+                                  onChange={(e) =>
+                                    void updateAdvertisement(item.id, {
+                                      enabled: e.target.checked,
+                                    })
+                                  }
+                                />
+                                Enabled
+                              </label>
                               <button
-                                className="subtle"
-                                onClick={stopTestAdvertisement}
+                                className="subtle icon-btn"
+                                aria-label="Edit advertisement"
+                                title="Edit advertisement"
+                                onClick={() => setAudioEdit({ kind: "advertisement", id: item.id, name: item.name, description: item.description ?? "" })}
                               >
-                                Stop Preview
+                                <Pencil size={17} />
                               </button>
-                            ) : (
+                              {activeTestAdvertisementId === item.id ? (
+                                <button
+                                  className="subtle"
+                                  onClick={stopTestAdvertisement}
+                                >
+                                  Stop Test
+                                </button>
+                              ) : (
+                                <button
+                                  className="subtle"
+                                  onClick={() => void testAdvertisement(item.id)}
+                                >
+                                  <Play size={16} />
+                                  Test Advertisement
+                                </button>
+                              )}
                               <button
-                                className="subtle"
-                                onClick={() => void testAdvertisement(item.id)}
+                                className="danger icon-btn"
+                                title="Delete audio file"
+                                aria-label="Delete advertisement"
+                                onClick={async () => {
+                                  if (!confirm(`Delete ${item.name}?`)) return;
+                                  try {
+                                    await window.twc.advertisementsDeleteFile(
+                                      item.id,
+                                    );
+                                    await persist({
+                                      ...data,
+                                      advertisements: data.advertisements.filter(
+                                        (x: any) => x.id !== item.id,
+                                      ),
+                                    });
+                                  } catch (e) {
+                                    notify(String(e));
+                                  }
+                                }}
                               >
-                                <Play size={16} />
-                                Test Advertisement
+                                <Trash2 />
                               </button>
-                            )}
-                            <button
-                              className="icon-btn"
-                              aria-label="Delete advertisement"
-                              onClick={async () => {
-                                if (!confirm(`Delete ${item.name}?`)) return;
-                                try {
-                                  await window.twc.advertisementsDeleteFile(
-                                    item.id,
-                                  );
-                                  await persist({
-                                    ...data,
-                                    advertisements: data.advertisements.filter(
-                                      (x: any) => x.id !== item.id,
-                                    ),
-                                  });
-                                } catch (e) {
-                                  notify(String(e));
-                                }
-                              }}
-                            >
-                              <Trash2 />
-                            </button>
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -3145,13 +3278,9 @@ export default function App() {
                         text="Import MP3 or WAV audio to build your advertisement library."
                       />
                     )}
-                  </div>
-                  <div className="panel form-panel">
-                    <h3>
-                      {advertisementScheduleForm.id
-                        ? "Edit advertisement schedule"
-                        : "Create advertisement schedule"}
-                    </h3> 
+                  </SettingsCard>
+                  <SettingsCard title={advertisementScheduleForm.id ? "Edit advertisement schedule" : "Create advertisement schedule"}
+                    description="Choose audio, playback days, and when advertisements should play.">
                     <label>
                       Schedule name
                       <input
@@ -3388,26 +3517,27 @@ export default function App() {
                       />
                       Schedule enabled
                     </label>
-                    <button className="primary" onClick={saveAdSchedule}>
-                      {advertisementScheduleForm.id
-                        ? "Save changes"
-                        : "Create schedule"}
-                    </button>
-                    {advertisementScheduleForm.id && (
-                      <button
-                        className="subtle schedule-cancel"
-                        onClick={() =>
-                          setAdvertisementScheduleForm(
-                            newAdvertisementScheduleForm(),
-                          )
-                        }
-                      >
-                        Cancel edit
+                    <div className="settings-actions">
+                      <button className="primary" onClick={saveAdSchedule}>
+                        {advertisementScheduleForm.id
+                          ? "Save changes"
+                          : "Create schedule"}
                       </button>
-                    )}
-                  </div>
-                  <div className="panel">
-                    <h3>Advertisement schedules</h3>
+                      {advertisementScheduleForm.id && (
+                        <button
+                          className="subtle"
+                          onClick={() =>
+                            setAdvertisementScheduleForm(
+                              newAdvertisementScheduleForm(),
+                            )
+                          }
+                        >
+                          Cancel edit
+                        </button>
+                      )}
+                    </div>
+                  </SettingsCard>
+                  <SettingsCard title="Advertisement schedules" description="Enable, edit, or delete saved advertisement schedules.">
                     {(data.advertisementSchedules || []).map(
                       (schedule: any) => {
                         const names = (schedule.advertisementIds || []).map(
@@ -3424,7 +3554,7 @@ export default function App() {
                               ? `${(schedule.days || []).join(", ")} · ${timeRange} · Random every ${schedule.minIntervalMinutes}-${schedule.maxIntervalMinutes} min`
                               : `${(schedule.days || []).join(", ")} · ${timeRange} · Every ${schedule.repeatIntervalMinutes} min`;
                         return (
-                          <div className="schedule-row" key={schedule.id}>
+                          <div className="schedule-row audio-schedule-row" key={schedule.id}>
                             <div className="schedule-name">
                               <b>{schedule.name}</b>
                               <span>
@@ -3451,7 +3581,7 @@ export default function App() {
                               {schedule.enabled ? "Enabled" : "Disabled"}
                             </label>
                             <button
-                              className="icon-btn"
+                              className="subtle icon-btn"
                               aria-label="Edit advertisement schedule"
                               onClick={() => {
                                 const enabledIds = new Set(
@@ -3474,7 +3604,7 @@ export default function App() {
                               <Pencil />
                             </button>
                             <button
-                              className="icon-btn"
+                              className="danger icon-btn"
                               aria-label="Delete advertisement schedule"
                               onClick={() => {
                                 if (confirm(`Delete ${schedule.name}?`))
@@ -3500,9 +3630,14 @@ export default function App() {
                         text="Create a weekly, random, or repeat schedule."
                       />
                     )}
-                  </div>
-                </>
+                  </SettingsCard>
+                </div>
               )}
+              {audioEdit && <AudioEditDialog item={audioEdit} onClose={() => setAudioEdit(null)} onSave={item => {
+                setAudioEdit(null);
+                if (item.kind === "announcement") void updateAnnouncement(item.id, { name: item.name });
+                else void updateAdvertisement(item.id, { name: item.name, description: item.description });
+              }} />}
             </>
           )}
           {page === "Settings" && (
@@ -3511,24 +3646,38 @@ export default function App() {
                 title="Settings"
                 sub="Application preferences and connected services."
               />
-              <div className="settings-tabs" role="tablist" aria-label="Settings sections">
-                {[["general", "General"], ["updates", "Updates"], ["spotify", "Spotify"], ["google", "Google Business"], ["scheduler", "Scheduler"], ["audio", "Audio"], ["remote", "LAN Remote"]].map(([id, label]) => (
-                  <button key={id} id={`settings-tab-${id}`} type="button" role="tab" aria-selected={settingsTab === id} aria-controls={`settings-panel-${id}`} tabIndex={settingsTab === id ? 0 : -1} className={settingsTab === id ? "active" : ""} onClick={() => setSettingsTab(id)}>{label}</button>
+              <div className="settings-tabs" role="tablist" aria-label="Settings sections" onKeyDown={event => {
+                const index = settingsTabs.findIndex(([id]) => id === settingsTab);
+                const count = settingsTabs.length;
+                const next = event.key === "Home" ? 0 : event.key === "End" ? count - 1
+                  : event.key === "ArrowLeft" ? (index + count - 1) % count
+                  : event.key === "ArrowRight" ? (index + 1) % count : -1;
+                if (next < 0) return;
+                event.preventDefault();
+                const id = settingsTabs[next][0];
+                setSettingsTab(id);
+                document.getElementById("settings-tab-" + id)?.focus();
+              }}>
+                {settingsTabs.map(([id, label]) => (
+                  <button key={id} id={`settings-tab-${id}`} type="button" role="tab" aria-selected={settingsTab === id} aria-controls={`settings-panel-${id}`} tabIndex={settingsTab === id ? 0 : -1} onClick={() => setSettingsTab(id)}>{label}</button>
                 ))}
               </div>
               {settingsTab === "remote" && (
-                <div id="settings-panel-remote" role="tabpanel" aria-labelledby="settings-tab-remote" className="settings-tab-panel">
+                <div id="settings-panel-remote" role="tabpanel" aria-labelledby="settings-tab-remote" className="settings-tab-panel form-surface">
                   <LanRemoteSettings />
                   <ClientAssignments announcementSchedules={data.announcementSchedules} advertisementSchedules={data.advertisementSchedules} />
                   <RemoteControllerDownload />
                 </div>
               )}
               {settingsTab === "updates" && (
-                <div id="settings-panel-updates" role="tabpanel" aria-labelledby="settings-tab-updates" className="settings-tab-panel">
-              <div className="panel form-panel updater-panel">
-                <h3>Application Updates</h3>
+                <div id="settings-panel-updates" role="tabpanel" aria-labelledby="settings-tab-updates" className="settings-tab-panel form-surface">
+              <SettingsCard title="Application Updates" description="Check for new versions and install updates for this Scheduler.">
                 <div className="setting-readonly"><b>Installed version</b><span>{updateStatus.currentVersion || branding.version || "…"}</span></div>
-                <p className={`updater-message updater-${updateStatus.status}`}>{updateStatus.message}</p>
+                <SettingsStatus live tone={updateStatus.status === "error" ? "error"
+                  : ["downloaded", "current"].includes(updateStatus.status) ? "success"
+                  : ["checking", "available", "downloading", "installing"].includes(updateStatus.status) ? "pending" : "neutral"}>
+                  {updateStatus.message || "Ready to check for updates"}
+                </SettingsStatus>
                 {updateStatus.status === "downloading" && <div className="update-progress" role="progressbar" aria-label="Update download progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={updateStatus.percent || 0}><span style={{ width: `${updateStatus.percent || 0}%` }} /></div>}
                 <div className="form-inline">
                   {updateStatus.status === "downloaded" ? (
@@ -3537,11 +3686,46 @@ export default function App() {
                     <button className="primary" disabled={["unsupported", "checking", "available", "downloading"].includes(updateStatus.status)} onClick={() => { void window.twc.updaterCheck().then(setUpdateStatus).catch((error) => notify(String(error).replace(/^Error: /, ""))); }}>{updateStatus.status === "checking" ? "Checking…" : "Check for Updates"}</button>
                   )}
                 </div>
-              </div>
+              </SettingsCard>
                 </div>
                )}
               {settingsTab === "general" && (
-                <div id="settings-panel-general-backups" role="group" aria-labelledby="settings-tab-general" className="settings-tab-panel general-settings-panel">
+                <div id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general" className="settings-tab-panel form-surface">
+              <div className="panel form-panel">
+                <h3>Startup &amp; Application Behavior</h3>
+                <p>Choose how TWC Spotify Scheduler starts on this Windows computer.</p>
+                <label className="checkline">
+                  <input type="checkbox" checked={!!data.settings.startWithWindows} onChange={(e) => updateSetting("startWithWindows", e.target.checked)} />
+                  Start with Windows
+                </label>
+                <small>Automatically launch the application when you sign in to Windows.</small>
+                <label className="checkline">
+                  <input type="checkbox" checked={!!data.settings.startMinimizedToTray} onChange={(e) => updateSetting("startMinimizedToTray", e.target.checked)} />
+                  Start Minimized to System Tray
+                </label>
+                <small>When launched at Windows sign-in, keep the main window hidden until you open it from the tray.</small>
+                <label htmlFor="missed-schedule-policy">Missed schedule recovery</label>
+                <select id="missed-schedule-policy" value={data.settings.missedSchedulePolicy || "skip"} onChange={(e) => updateSetting("missedSchedulePolicy", e.target.value)}>
+                  <option value="skip">Skip missed music starts</option>
+                  <option value="latest-within-5-minutes">Run only the latest start if no more than 5 minutes late</option>
+                </select>
+                <small>Older starts are always skipped. Missed announcements are never replayed.</small>
+              </div>
+              <div className="panel form-panel branding-panel">
+                <h3>Application Branding</h3>
+                <p>Personalize the name and images shown in this installation.</p>
+                <label>Pharmacy Name<input maxLength={100} value={branding.pharmacyName} onChange={(e) => setBranding((current: any) => ({ ...current, pharmacyName: e.target.value }))} /></label>
+                <div className="branding-upload-grid">
+                  <div><b>Pharmacy Logo</b><div className="branding-preview">{branding.pharmacyLogoPreview ? <img src={branding.pharmacyLogoPreview} alt="Pharmacy logo preview" /> : <span>Default TWC logo</span>}</div><button className="subtle" onClick={() => void uploadBrandAsset("logo")}>Choose Logo</button></div>
+                  <div><b>Application Icon</b><div className="branding-preview icon-preview">{branding.pharmacyIconPreview ? <img src={branding.pharmacyIconSizes?.[128] || branding.pharmacyIconPreview} alt="Application icon preview" /> : <span>Default TWC icon</span>}</div><button className="subtle" onClick={() => void uploadBrandAsset("icon")}>Choose Icon</button></div>
+                </div>
+                <small>PNG, JPG, JPEG, or WebP. Maximum file size: 5 MB. The Windows executable icon is set during packaging.</small>
+                <div className="form-inline"><button className="primary" onClick={() => void window.twc.brandingSave(branding).then(setBranding).then(() => notify("Application branding saved.")).catch((e) => notify(String(e).replace(/^Error: /, "")))}>Save Changes</button><button className="danger" onClick={() => {
+                  if (window.confirm("Reset the application name, logo, and icon to the TWC defaults?")) {
+                    void window.twc.brandingReset().then(setBranding).then(() => notify("Default TWC branding restored.")).catch((e) => notify(String(e)));
+                  }
+                }}>Reset to Default</button></div>
+              </div>
                   <div className="panel form-panel">
                     <h3>Transfer Settings</h3>
                     <p>Move application settings, schedules, and saved playlist configuration to another PC. Connection tokens and local branding files are not included.</p>
@@ -3606,7 +3790,7 @@ export default function App() {
                       <p>Created {formatLocalDateTime(restoreBackupPreview.createdAt, { seconds: true })} · Version {restoreBackupPreview.appVersion} · {(restoreBackupPreview.totalBytes / (1024 * 1024)).toFixed(1)} MB · {restoreBackupPreview.fileCount} files</p>
                       <p>Includes: {restoreBackupPreview.categories.join(", ")}</p>
                       <div className="form-inline">
-                        <button className="primary" disabled={backupStatus?.busy} onClick={async () => {
+                        <button className="danger" disabled={backupStatus?.busy} onClick={async () => {
                           const approved = window.confirm("Restore this backup? Current application data will first be saved as a safety backup. The application will restart after the restore.");
                           if (!approved) return;
                           try { await window.twc.backupRestore(restoreBackupPreview.token); setRestoreBackupPreview(null); notify("Restore completed. Restarting the application…"); }
@@ -3618,6 +3802,7 @@ export default function App() {
                   </div>
                   <div className="panel">
                     <h3>Backup History</h3>
+                    <p>Review recent backup attempts and delete backups you no longer need.</p>
                     {backupStatus?.settings?.history?.length ? <div className="schedule-list">
                       {[...backupStatus.settings.history].reverse().map((item: any, index: number) => {
                         const created = formatLocalDateTime(item.createdAt, { seconds: true });
@@ -3627,7 +3812,7 @@ export default function App() {
                             <b>{created} · {complete ? "Complete" : "Failed"}</b>
                             <span>{complete ? `${(item.size / (1024 * 1024)).toFixed(1)} MB · ${item.reasonType || "backup"}` : item.reason || "Backup did not finish"}</span>
                           </div>
-                          <button className="subtle" aria-label={`Delete backup from ${created}`} disabled={!complete || !item.file || backupStatus.busy} onClick={async () => {
+                          <button className="danger" aria-label={`Delete backup from ${created}`} disabled={!complete || !item.file || backupStatus.busy} onClick={async () => {
                             try {
                               const removed = await window.twc.backupDelete(item.file);
                               if (removed === null) return;
@@ -3641,50 +3826,13 @@ export default function App() {
                     <small>Automatic backups are checked while the application is running, including when it is hidden in the system tray. A backup is also attempted before installing an application update.</small>
                   </div>
                 </div>
-              )}
-              {settingsTab === "general" && (
-                <div id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general" className="settings-tab-panel general-settings-panel">
-              <div className="panel form-panel">
-                <h3>Startup &amp; Application Behavior</h3>
-                <p>Choose how TWC Spotify Scheduler starts on this Windows computer.</p>
-                <label className="checkline">
-                  <input type="checkbox" checked={!!data.settings.startWithWindows} onChange={(e) => updateSetting("startWithWindows", e.target.checked)} />
-                  Start with Windows
-                </label>
-                <small>Automatically launch the application when you sign in to Windows.</small>
-                <label className="checkline">
-                  <input type="checkbox" checked={!!data.settings.startMinimizedToTray} onChange={(e) => updateSetting("startMinimizedToTray", e.target.checked)} />
-                  Start Minimized to System Tray
-                </label>
-                <small>When launched at Windows sign-in, keep the main window hidden until you open it from the tray.</small>
-                <label htmlFor="missed-schedule-policy">Missed schedule recovery</label>
-                <select id="missed-schedule-policy" value={data.settings.missedSchedulePolicy || "skip"} onChange={(e) => updateSetting("missedSchedulePolicy", e.target.value)}>
-                  <option value="skip">Skip missed music starts</option>
-                  <option value="latest-within-5-minutes">Run only the latest start if no more than 5 minutes late</option>
-                </select>
-                <small>Older starts are always skipped. Missed announcements are never replayed.</small>
-              </div>
-              <div className="panel form-panel branding-panel">
-                <h3>Application Branding</h3>
-                <p>Personalize the name and images shown in this installation.</p>
-                <label>Pharmacy Name<input maxLength={100} value={branding.pharmacyName} onChange={(e) => setBranding((current: any) => ({ ...current, pharmacyName: e.target.value }))} /></label>
-                <div className="branding-upload-grid">
-                  <div><b>Pharmacy Logo</b><div className="branding-preview">{branding.pharmacyLogoPreview ? <img src={branding.pharmacyLogoPreview} alt="Pharmacy logo preview" /> : <span>Default TWC logo</span>}</div><button className="subtle" onClick={() => void uploadBrandAsset("logo")}>Choose Logo</button></div>
-                  <div><b>Application Icon</b><div className="branding-preview icon-preview">{branding.pharmacyIconPreview ? <img src={branding.pharmacyIconSizes?.[128] || branding.pharmacyIconPreview} alt="Application icon preview" /> : <span>Default TWC icon</span>}</div><button className="subtle" onClick={() => void uploadBrandAsset("icon")}>Choose Icon</button></div>
-                </div>
-                <small>PNG, JPG, JPEG, or WebP. Maximum file size: 5 MB. The Windows executable icon is set during packaging.</small>
-                <div className="form-inline"><button className="primary" onClick={() => void window.twc.brandingSave(branding).then(setBranding).then(() => notify("Application branding saved.")).catch((e) => notify(String(e).replace(/^Error: /, "")))}>Save Changes</button><button className="subtle" onClick={() => void window.twc.brandingReset().then(setBranding).then(() => notify("Default TWC branding restored.")).catch((e) => notify(String(e)))}>Reset to Default</button></div>
-              </div>
-                </div>
                )}
               {settingsTab === "spotify" && (
-                <div id="settings-panel-spotify" role="tabpanel" aria-labelledby="settings-tab-spotify" className="settings-tab-panel">
+                <div id="settings-panel-spotify" role="tabpanel" aria-labelledby="settings-tab-spotify" className="settings-tab-panel form-surface">
               <div className="panel form-panel">
                 <h3>Spotify</h3>
                 <p>
-                  Connect using Spotify's authorization code with PKCE. Tokens
-                  stay in Electron's main process and are encrypted with the
-                  operating system credential store.
+                  Connect Spotify to control playback and access playlists. Windows protects the saved connection.
                 </p>
                 <label>
                   Spotify Client ID
@@ -3705,12 +3853,8 @@ export default function App() {
                 </small>
                 <div className="spotify-connection-layout">
                   <div className="spotify-connection-status">
-                    <span
-                      className={
-                        spotify.connected ? "connected-dot" : "disconnected-dot"
-                      }
-                    ></span>
-                    <span role="status">
+                    <SettingsStatus live tone={spotifyAuthorizationStage || spotify.message === "Checking..." ? "pending"
+                      : spotify.connected ? "success" : spotify.state === "disconnected" ? "neutral" : "error"}>
                       {spotifyAuthorizationStage === "waiting" ? "Waiting for authorization in your browser."
                         : spotifyAuthorizationStage ? "Connecting to Spotify…"
                         : spotify.connected ? spotify.name ? `Connected as ${spotify.name}` : "Connected to Spotify"
@@ -3718,7 +3862,7 @@ export default function App() {
                         : spotify.message === "Checking..." ? "Checking Spotify connection…"
                         : spotify.state === "disconnected" || /Connect Spotify in Settings/i.test(spotify.message) ? "Not connected"
                         : `Connection error. ${spotify.message}`}
-                    </span>
+                    </SettingsStatus>
                   </div>
                   {spotify.connected && spotify.state === "no-playback-device" && <small>{spotify.recoveryMessage}</small>}
                   {spotifyAuthorizationError && <small className="updater-error" role="alert">
@@ -3735,7 +3879,7 @@ export default function App() {
                       <button className="subtle" onClick={() => void window.twc.spotifyCancelConnect().catch(error => notify(String(error)))}>Cancel authorization</button>
                     )}
                     {spotify.connected && !spotifyAuthorizationStage && (
-                      <button className="subtle" onClick={disconnect}>
+                      <button className="danger" onClick={() => { if (window.confirm("Disconnect Spotify? Playback controls will require you to connect again.")) void disconnect(); }}>
                         Disconnect Spotify
                       </button>
                     )}
@@ -3759,13 +3903,11 @@ export default function App() {
                 </div>
                )}
               {settingsTab === "google" && (
-                <div id="settings-panel-google" role="tabpanel" aria-labelledby="settings-tab-google" className="settings-tab-panel">
+                <div id="settings-panel-google" role="tabpanel" aria-labelledby="settings-tab-google" className="settings-tab-panel form-surface">
               <div className="panel form-panel google-panel">
                 <h3>Google Business Profile</h3>
                 <p>
-                  Official Business Information API integration. OAuth uses the
-                  system browser and loopback callback; access tokens remain
-                  encrypted in Electron secure storage.
+                  Connect a Google account to review business hours and import them into the Scheduler.
                 </p>
                 <section className="google-settings-section">
                   <h4>Account</h4>
@@ -3781,18 +3923,9 @@ export default function App() {
                   </label>
                   <div className="google-connection-layout">
                     <div className="google-connection-status">
-                      <span
-                        className={
-                          googleConnected ? "connected-dot" : "disconnected-dot"
-                        }
-                      ></span>
-                      <span className="google-status">
-                        {googleDemo
-                          ? "Demo mode  |  mock data"
-                          : googleConnected
-                            ? "Google account connected"
-                            : "Google account not connected"}
-                      </span>
+                      <SettingsStatus live tone={googleBusy || googleDemo ? "pending" : googleConnected ? "success" : "neutral"}>
+                        {googleBusy ? "Working…" : googleDemo ? "Demo data" : googleConnected ? "Connected" : "Disconnected"}
+                      </SettingsStatus>
                     </div>
                     <div className="google-connection-actions">
                     <button
@@ -3804,16 +3937,17 @@ export default function App() {
                     </button>
                     {googleConnected && (
                       <button
-                        className="subtle"
+                        className="danger"
                         disabled={googleBusy}
-                        onClick={() =>
+                        onClick={() => {
+                          if (!window.confirm("Disconnect Google Business Profile? Existing schedules will be kept.")) return;
                           void (window.twc as any)
                             .googleDisconnect()
                             .then(() => {
                               setGoogleConnected(false);
                               setGoogleLocations([]);
-                            })
-                        }
+                            });
+                        }}
                       >
                         Disconnect
                       </button>
@@ -3827,6 +3961,8 @@ export default function App() {
                     </button>
                     </div>
                   </div>
+                  <details className="settings-advanced">
+                  <summary>Advanced OAuth setup</summary>
                   <small>
                     Google documents the Desktop token exchange secret as
                     optional. If Google reports that a client secret is missing,
@@ -3838,8 +3974,9 @@ export default function App() {
                     disabled={googleBusy || !data.settings.googleClientId}
                     onClick={() => void googleImportDesktopClient()}
                   >
-                    Import optional Desktop OAuth client JSON
+                    Import Desktop OAuth Client JSON
                   </button>
+                  </details>
                 </section>
                 {googleLocations.length > 0 && (
                   <section className="google-settings-section">
@@ -3920,7 +4057,7 @@ export default function App() {
                   </small>
                 )}
                 {googleError && (
-                  <p className="spotify-open-error">{googleError}</p>
+                  <p className="settings-error" role="alert">{googleError}</p>
                 )}
                 {googleHours && (
                   <section className="google-settings-section">
@@ -4141,7 +4278,7 @@ export default function App() {
               </div>
               <section className="panel form-panel google-csv-panel csv-import-help">
                   <div>
-                    <h4>Import business hours from CSV</h4>
+                    <h3>Import Business Hours from CSV</h3>
                     <p>
                       Choose the matching CSV type. Review the parsed hours
                       and grouped schedules before applying changes.
@@ -4231,9 +4368,11 @@ export default function App() {
                 </div>
               )}
               {settingsTab === "scheduler" && (
-                <div id="settings-panel-scheduler" role="tabpanel" aria-labelledby="settings-tab-scheduler" className="settings-tab-panel">
+                <div id="settings-panel-scheduler" role="tabpanel" aria-labelledby="settings-tab-scheduler" className="settings-tab-panel form-surface">
               <div className="panel form-panel">
                 <h3>Scheduler</h3>
+                <p>Control whether the Scheduler runs automatically at the configured times.</p>
+                <SettingsStatus tone={data.settings.schedulerEnabled ? "success" : "neutral"}>{data.settings.schedulerEnabled ? "Enabled" : "Disabled"}</SettingsStatus>
                 <div className="setting-readonly">
                   <b>Computer time zone</b>
                   <span>
@@ -4255,8 +4394,11 @@ export default function App() {
                   Schedule times always follow the Windows computer's current
                   local time and time-zone rules.
                 </small>
+                <details className="settings-advanced">
+                <summary>Restore defaults</summary>
+                <p>Reset scheduling and Spotify preferences and disconnect Spotify.</p>
                 <button
-                  className="subtle"
+                  className="danger"
                   onClick={() => {
                     if (
                       !confirm(
@@ -4281,37 +4423,32 @@ export default function App() {
                     void persist(next, true);
                   }}
                 >
-                  Restore settings defaults
+                  Restore Settings Defaults
                 </button>
+                </details>
               </div>
                 </div>
                )}
               {settingsTab === "audio" && (
-                <div id="settings-panel-audio" role="tabpanel" aria-labelledby="settings-tab-audio" className="settings-tab-panel">
-              <div className="panel form-panel">
-                <h3>Audio</h3>
-                <p>
-                  A short test tone is sent through the Windows default audio
-                  output. The app can confirm playback was requested, but you
-                  must confirm that it is audible.
-                </p>
-                <button className="subtle" onClick={audioTest}>
+                <div id="settings-panel-audio" role="tabpanel" aria-labelledby="settings-tab-audio" className="settings-tab-panel form-surface">
+              <SettingsCard title="Audio Output" description="Play a short test tone through the Windows default audio output. Listen to confirm the tone is audible.">
+                <button className="primary" onClick={audioTest}>
                   <Volume2 size={18} />
                   Test audio output
                 </button>
-              </div>
+              </SettingsCard>
                 </div>
                )}
             </>
           )}
           {page === "Logs" && (
-            <>
+            <div className="form-surface standard-page logs-page">
               <PageHeading
                 title="Logs"
                 sub="Recent application activity and integration errors."
                 action={
                   <button
-                    className="subtle"
+                    className="danger"
                     onClick={() => {
                       if (confirm("Clear all logs?"))
                         void window.twc
@@ -4330,54 +4467,34 @@ export default function App() {
                   </button>
                 }
               />
-              <div className="panel">
-                {data.logs?.length ? (
-                  <div className="log-list">
-                    {data.logs.map((l: any, i: number) => (
-                      <div className="log-row" key={i}>
-                        <time dateTime={l.time}>{formatLocalDateTime(l.time, { seconds: true })}</time>
-                        <b className={`level ${l.level}`}>{l.level}</b>
-                        <span>{formatLogDateTimes(l.message)}</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <Empty
-                    title="No logs yet"
-                    text="Application and integration events will appear here."
-                  />
-                )}
-              </div>
-            </>
+              <LogEntries entries={data.logs || []} />
+            </div>
           )}
           {page === "About" && (
-            <>
+            <div className="form-surface standard-page about-page">
               <PageHeading title="About" sub={`${branding.pharmacyName} Music Scheduler`} />
-              <div className="panel about">
-                <span className="app-mark">
-                  <img src={branding.pharmacyLogoPreview || branding.pharmacyIconSizes?.[128] || branding.pharmacyIconPreview || "./icons/app-icon.ico"} alt={`${branding.pharmacyName} brand`} />
-                </span>
-                <h2>{branding.pharmacyName}</h2>
-                <p>Music Scheduler | Version {branding.version || "…"}</p>
-                <p>
-                  A local desktop tool for configuring music schedules and quiet
-                  hours.
-                </p>
-                <div className="about-note">
-                  Schedules use this computer’s local time. Missed music starts
-                  follow the recovery policy in Settings; expired announcements
-                  are skipped, and active Quiet Hours are re-applied on startup
-                  or wake.
+              <SettingsCard title={branding.pharmacyName} description="A local desktop tool for configuring music schedules and quiet hours.">
+                <div className="about-identity">
+                  <span className="app-mark">
+                    <img src={branding.pharmacyLogoPreview || branding.pharmacyIconSizes?.[128] || branding.pharmacyIconPreview || "./icons/app-icon.ico"} alt={`${branding.pharmacyName} brand`} />
+                  </span>
+                  <div>
+                    <strong>Music Scheduler</strong>
+                    <div className="about-version"><SettingsStatus>Version {branding.version || "..."}</SettingsStatus></div>
+                  </div>
                 </div>
-                <a
-                  href="https://developer.spotify.com/documentation/web-api"
-                  target="_blank"
-                  rel="noreferrer"
-                >
+              </SettingsCard>
+              <SettingsCard title="Schedule Behavior" description="Schedules use this computer's local time.">
+                <p>
+                  Missed music starts follow the recovery policy in Settings. Expired announcements are skipped, and active Quiet Hours are re-applied on startup or wake.
+                </p>
+              </SettingsCard>
+              <SettingsCard title="Documentation" description="Reference information for the Spotify integration.">
+                <a className="about-doc-link" href="https://developer.spotify.com/documentation/web-api" target="_blank" rel="noreferrer">
                   Spotify Web API documentation <ExternalLink size={14} />
                 </a>
-              </div>
-            </>
+              </SettingsCard>
+            </div>
           )}
           <footer className="footer">
             <div className="scheduler-state">
@@ -4490,13 +4607,13 @@ function ExceptionDialog({
       className="overlay"
       onMouseDown={(e) => e.target === e.currentTarget && onCancel()}
     >
-      <form className="dialog" onSubmit={submit}>
+      <form className="dialog form-surface schedule-editor" role="dialog" aria-modal="true" aria-labelledby="exception-editor-title" onSubmit={submit}>
         <div className="dialog-head">
           <div>
-            <h2>Date exception</h2>
+            <h2 id="exception-editor-title">Date exception</h2>
             <span>Change scheduled playback for one local calendar date.</span>
           </div>
-          <button type="button" className="icon-btn" onClick={onCancel}>
+          <button type="button" className="subtle icon-btn" aria-label="Close editor" onClick={onCancel}>
             <X />
           </button>
         </div>
@@ -4560,6 +4677,63 @@ function PageHeading({ title, sub, action }: any) {
     </div>
   );
 }
+type LogEntry = { time: string; level: string; message: string };
+
+function LogEntries({ entries }: { entries: LogEntry[] }) {
+  const [query, setQuery] = useState("");
+  const [level, setLevel] = useState("");
+  const levels = [...new Set(entries.map(entry => entry.level))].sort();
+  const activeLevel = levels.includes(level) ? level : "";
+  const term = query.trim().toLowerCase();
+  const filtered = entries.flatMap(entry => {
+    const timestamp = formatLocalDateTime(entry.time, { seconds: true });
+    const message = formatLogDateTimes(entry.message);
+    const label = logLevelNames[entry.level] ?? entry.level;
+    return (!activeLevel || entry.level === activeLevel) &&
+      (!term || [timestamp, entry.time, label, message, entry.message].some(value => value.toLowerCase().includes(term)))
+      ? [{ ...entry, timestamp, message, label }] : [];
+  });
+
+  return (
+    <SettingsCard title="Activity Log" description="Review Scheduler activity and integration diagnostics.">
+      {entries.length > 0 && (
+        <div className="log-filters">
+          <label className="settings-field">Search logs
+            <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search messages or dates" />
+          </label>
+          <label className="settings-field">Severity
+            <select value={activeLevel} onChange={event => setLevel(event.target.value)}>
+              <option value="">All severities</option>
+              {levels.map(value => <option key={value} value={value}>{logLevelNames[value] ?? value}</option>)}
+            </select>
+          </label>
+          {(query || activeLevel) && <button className="subtle" type="button" onClick={() => { setQuery(""); setLevel(""); }}>Clear Filters</button>}
+        </div>
+      )}
+      {filtered.length > 0 ? (
+        <>
+          {(term || activeLevel) && <small role="status">{filtered.length} of {entries.length} entries</small>}
+          <div className="log-list">
+            {filtered.map((entry, index) => (
+              <div className="log-entry" key={index}>
+                <time dateTime={entry.time}>{entry.timestamp}</time>
+                <SettingsStatus tone={entry.level === "error" ? "error" : entry.level === "warn" ? "pending" : entry.level === "success" ? "success" : "neutral"}>{entry.label}</SettingsStatus>
+                <span className="log-message">{entry.message}</span>
+              </div>
+            ))}
+          </div>
+        </>
+      ) : entries.length > 0 ? (
+        <Empty title="No matching entries" text="Try another search or severity." />
+      ) : (
+        <Empty title="No logs yet" text="Application and integration events will appear here." />
+      )}
+    </SettingsCard>
+  );
+}
+
+const logLevelNames: Record<string, string> = { info: "Info", warn: "Warning", error: "Error", success: "Success" };
+
 function Empty({ title, text }: any) {
   return (
     <div className="empty">
@@ -4664,15 +4838,15 @@ function ScheduleDialog({
       className="overlay"
       onMouseDown={(e) => e.target === e.currentTarget && onCancel()}
     >
-      <form className="dialog" onSubmit={submit}>
+      <form className="dialog form-surface schedule-editor" role="dialog" aria-modal="true" aria-labelledby="schedule-editor-title" onSubmit={submit}>
         <div className="dialog-head">
           <div>
-            <h2>{initial ? "Edit schedule" : "New schedule"}</h2>
+            <h2 id="schedule-editor-title">{initial ? "Edit schedule" : "New schedule"}</h2>
             <span>
               Configure recurring local-time playback or quiet-hour boundaries.
             </span>
           </div>
-          <button type="button" className="icon-btn" onClick={onCancel}>
+          <button type="button" className="subtle icon-btn" aria-label="Close editor" onClick={onCancel}>
             <X />
           </button>
         </div>

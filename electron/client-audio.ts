@@ -184,7 +184,10 @@ export class ClientAudioQueue {
   }
 
   revoke(token: string) {
-    const id = deviceId(token);
+    this.revokeId(deviceId(token));
+  }
+
+  revokeId(id: string) {
     const job = this.devices.get(id)?.job;
     if (job) this.settle(id, job.id, "Interrupted");
     this.devices.delete(id);

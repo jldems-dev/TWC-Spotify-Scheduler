@@ -47,17 +47,20 @@
     </div>
     <p id="connection-detail" class="note" role="status" hidden></p>
     <form id="server-form" hidden>
+      <label for="schedulers">Nearby Schedulers</label>
+      <select id="schedulers" aria-describedby="discovery-status">
+        <option value="">Select a Scheduler</option>
+      </select>
+      <p id="discovery-status" class="note" role="status"></p>
+      <button id="scan" class="secondary subtle" type="button">Search Again</button>
       <label for="server">Scheduler Server Address</label>
       <input id="server" maxlength="64" placeholder="192.168.1.20:38942" spellcheck="false" autocomplete="off" aria-describedby="server-help" required>
       <p id="server-help" class="note">Find the address in the Scheduler’s LAN Remote settings.</p>
-      <div id="pairing" hidden>
-        <label for="access-code">Access code from Admin</label>
-        <input id="access-code" type="password" maxlength="43" autocomplete="off" required>
-      </div>
+      <p id="pairing" role="status" hidden>Pending approval. Ask the Scheduler Admin to match code <strong id="pairing-code"></strong> in LAN Remote settings. The code expires in two minutes.</p>
       <div class="connection-actions">
         <button id="connect" type="submit" class="primary">Connect</button>
         <button id="open-sync" type="button" class="secondary subtle">Sync Status</button>
-        <button id="forget" class="secondary subtle" type="button" hidden>Forget Server</button>
+        <button id="forget" class="secondary subtle" type="button" hidden>Forget Scheduler</button>
       </div>
     </form>
     <section id="client-update" aria-labelledby="update-title" hidden>

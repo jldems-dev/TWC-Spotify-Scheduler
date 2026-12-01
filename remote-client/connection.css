@@ -42,7 +42,7 @@ label { display: block; margin-bottom: 5px; font-weight: 600; }
 #connection-dialog #close-settings:not([hidden]) { flex: 0 0 38px; padding: 0; }
 #connection-dialog #server-form { margin-top: 10px; }
 #connection-dialog label { margin: 0; font-weight: 400; }
-#connection-dialog #pairing:not([hidden]) { display: grid; gap: 10px; margin: 0; }
+#connection-dialog #pairing:not([hidden]) { margin: 0; }
 #connection-dialog #server-help { margin: 0; }
 #connection-dialog .connection-actions { margin: 0; padding: 0; border: 0; }
 #connection-dialog .connection-actions button { letter-spacing: -.45px; }
@@ -51,18 +51,19 @@ html.dashboard-behind-settings, html.dashboard-behind-settings body:has(.client-
 html.dashboard-behind-settings .client-heading { background: #fbfcfe; }
 html.dashboard-behind-settings .connection-content { visibility: hidden; }
 #server-form { margin-top: 18px; }
-.connection-panel input { width: 100%; min-height: 42px; padding-inline: 12px; border-color: #c9d4e5; }
+.connection-panel input, .connection-panel select { width: 100%; min-height: 42px; padding-inline: 12px; border-color: #c9d4e5; }
 .connection-content .connection-panel button:hover:not(:disabled) { filter: brightness(.96); }
 .connection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 18px; padding-top: 16px; border-top: 1px solid #e5eaf2; }
 .connection-actions #connect { min-width: 108px; font-weight: 600; }
 .connection-actions #forget, #connection-dialog #forget { color: #9c3c2a; border-color: #e3cbca; }
-input, button { min-height: 37px; padding: 5px 11px; border-radius: 9px; font: inherit; }
-input { flex: 1; min-width: 0; border: 1px solid #8190a8; }
+input, select, button { min-height: 37px; padding: 5px 11px; border-radius: 9px; font: inherit; }
+input, select { flex: 1; min-width: 0; border: 1px solid #8190a8; }
 button { border: 1px solid #287eff; background: #287eff; color: #fff; cursor: pointer; }
 button:disabled { opacity: .65; cursor: wait; }
 .secondary { background: #fff; color: #1769d2; }
 #pairing { margin-top: 16px; }
-input:focus-visible, button:focus-visible { outline: 2px solid #251d51; outline-offset: 2px; }
+#pairing-code { font-size: 1.4em; letter-spacing: .12em; font-variant-numeric: tabular-nums; }
+input:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid #251d51; outline-offset: 2px; }
 p { margin: 5px 0 0; overflow-wrap: anywhere; }
 .note { color: #52647f; font-size: 12px; }
 #client-update { margin-top: 16px; padding-top: 14px; border-top: 1px solid #e5eaf2; }

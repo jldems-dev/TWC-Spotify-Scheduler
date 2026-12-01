@@ -1,6 +1,7 @@
 import {
   app,
   BrowserWindow,
+  clipboard,
   ipcMain,
   dialog,
   Menu,
@@ -773,6 +774,7 @@ function playScheduledAudio(kind: AudioKind, scheduleId: string, id: string, vol
 }
 
 const lanRemote = new LanRemote({
+  discoveryName: `TWC Spotify Scheduler · ${os.hostname().slice(0, 65)}`,
   pairings: lanPairings,
   clientAudio: { queue: clientAudio, read: readClientAudio },
   clientSync,
@@ -1810,6 +1812,33 @@ ipcMain.handle("lan-remote:installer", async event => {
 ipcMain.handle("lan-remote:status", event => {
   assertTrustedSender(event);
   return lanRemote.status();
+});
+ipcMain.handle("lan-remote:copy-address", event => {
+  assertTrustedSender(event);
+  const { url } = lanRemote.status();
+  if (!url) return false;
+  clipboard.writeText(url);
+  return true;
+});
+ipcMain.handle("lan-remote:rotate-access-code", event => {
+  assertTrustedSender(event);
+  lanRemote.rotateAccessCode();
+  return lanRemote.status();
+});
+ipcMain.handle("lan-remote:clients", event => {
+  assertTrustedSender(event);
+  return lanPairings.management(lanRemote.status().online);
+});
+ipcMain.handle("lan-remote:decide-pairing", (event, id, approve) => {
+  assertTrustedSender(event);
+  if (typeof id !== "string" || !/^[a-f0-9]{32}$/.test(id) || typeof approve !== "boolean") return false;
+  return lanPairings.decide(id, approve);
+});
+ipcMain.handle("lan-remote:revoke-client", async (event, id) => {
+  assertTrustedSender(event);
+  if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid Client.");
+  await lanPairings.revokeId(id);
+  clientAudio.revokeId(id);
 });
 ipcMain.handle("lan-remote:revoke-pairings", async event => {
   assertTrustedSender(event);

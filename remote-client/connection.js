@@ -9,12 +9,76 @@ const dialog = document.getElementById("connection-dialog");
 const panel = document.getElementById("connection-panel");
 const content = panel.parentElement;
 const button = document.getElementById("connect");
-const code = document.getElementById("access-code");
+const schedulers = document.getElementById("schedulers");
+const scan = document.getElementById("scan");
+const discoveryStatus = document.getElementById("discovery-status");
+const code = document.getElementById("pairing-code");
 const pairing = document.getElementById("pairing");
 const forget = document.getElementById("forget");
 let saved;
 let expanded = false;
 let busy = false;
+let waiting = false;
+let scanning = false;
+let scanTimer;
+let discovered = [];
+
+async function refreshSchedulers() {
+  if (scanning || form.hidden) return;
+  scanning = true;
+  scan.disabled = true;
+  discoveryStatus.textContent = "Looking for Schedulers...";
+  try {
+    const online = await window.connection.discover();
+    const addresses = new Set(online.map(item => item.address));
+    discovered = [...online.map(item => ({ ...item, online: true })),
+      ...discovered.filter(item => !addresses.has(item.address)).map(item => ({ ...item, online: false }))].slice(0, 32);
+    schedulers.replaceChildren(new Option("Select a Scheduler", ""));
+    for (const item of discovered) {
+      const option = new Option(`${item.name} (${item.address.slice(7)}) ? ${item.online ? "Available" : "Unavailable"}`, item.address);
+      option.disabled = !item.online;
+      schedulers.add(option);
+    }
+    schedulers.value = addresses.has(address.value) ? address.value : "";
+    discoveryStatus.textContent = online.length ? "" : "No Scheduler found. You can enter its address manually.";
+  } catch {
+    discoveryStatus.textContent = "Discovery is unavailable. You can enter the Scheduler address manually.";
+  } finally {
+    scanning = false;
+    scan.disabled = false;
+  }
+}
+
+async function checkPairing() {
+  if (!waiting) return;
+  try {
+    const result = await window.connection.pairingStatus();
+    if (result.pairing === "pending") {
+      if (result.message) {
+        detail.textContent = result.message;
+        detail.hidden = false;
+      } else if (detail.textContent === "Scheduler unreachable. Waiting for it to come back online.") {
+        detail.hidden = true;
+      }
+      setTimeout(checkPairing, 3000);
+      return;
+    }
+    waiting = false;
+    if (result.pairing === "approved") {
+      address.value = result.address;
+      showState(result);
+      detail.textContent = "Pairing approved. Connecting to the Scheduler.";
+      detail.hidden = false;
+    } else {
+      showState(result);
+    }
+  } catch {
+    waiting = false;
+    showState({ error: "Could not check the pairing request." });
+  } finally {
+    updateFields();
+  }
+}
 
 function showState(state) {
   if (!state.error) {
@@ -57,15 +121,23 @@ function updateFields() {
   const sameServer = matchesSavedAddress();
   close.hidden = !saved?.settingsOpen;
   document.getElementById("client-update").hidden = !saved?.settingsOpen;
+  const wasHidden = form.hidden;
   form.hidden = !known || !(expanded || saved.settingsOpen);
+  if (form.hidden) {
+    clearInterval(scanTimer);
+    scanTimer = undefined;
+  } else if (wasHidden) {
+    void refreshSchedulers();
+    scanTimer = setInterval(refreshSchedulers, 15000);
+  }
   toggle.setAttribute("aria-expanded", String(!form.hidden));
-  pairing.hidden = !known || (hasPairing && sameServer);
-  code.required = !pairing.hidden;
-  if (pairing.hidden) code.value = "";
-  button.textContent = hasPairing && sameServer ? "Reconnect" : "Connect";
-  button.disabled = busy || (saved?.storageUnavailable && sameServer);
+  pairing.hidden = !waiting;
+  button.textContent = hasPairing && sameServer ? "Reconnect" : "Request Pairing";
+  button.disabled = busy || waiting || (saved?.storageUnavailable && sameServer);
+  schedulers.disabled = busy || waiting;
+  address.disabled = busy || waiting;
   forget.hidden = !saved?.address;
-  forget.disabled = busy;
+  forget.disabled = busy || waiting;
 }
 
 toggle.addEventListener("click", () => {
@@ -77,7 +149,15 @@ const headerObserver = new ResizeObserver(() => {
   void window.connection.reportHeaderHeight(header.getBoundingClientRect().height).catch(() => {});
 });
 headerObserver.observe(header);
-address.addEventListener("input", updateFields);
+address.addEventListener("input", () => {
+  schedulers.value = address.value;
+  updateFields();
+});
+schedulers.addEventListener("change", () => {
+  if (schedulers.value) address.value = schedulers.value;
+  updateFields();
+});
+scan.addEventListener("click", () => void refreshSchedulers());
 window.connection.onStatus(showState);
 void window.connection.status().then(showState).catch(() =>
   showState({ error: "Could not read the saved connection settings." }));
@@ -97,13 +177,18 @@ dialog.addEventListener("click", event => {
 
 form.addEventListener("submit", async event => {
   event.preventDefault();
-  if (busy) return;
+  if (busy || waiting) return;
   busy = true;
-  const accessCode = pairing.hidden ? "" : code.value.trim();
-  code.value = "";
   updateFields();
   try {
-    const state = await window.connection.connect(address.value, accessCode);
+    const state = await window.connection.connect(address.value);
+    if (state.pairing === "pending") {
+      waiting = true;
+      code.textContent = state.code;
+      detail.hidden = true;
+      setTimeout(checkPairing, 3000);
+      return;
+    }
     if (!state.error && state.address) address.value = state.address;
     showState(state);
     if (!state.error && state.paired) expanded = false;
@@ -116,14 +201,14 @@ form.addEventListener("submit", async event => {
 });
 
 forget.addEventListener("click", async () => {
-  if (busy) return;
+  if (busy || waiting) return;
   busy = true;
   updateFields();
   try {
     const state = await window.connection.forget();
     if (!state.error) {
       address.value = "";
-      code.value = "";
+      schedulers.value = "";
     }
     showState(state);
   } catch {

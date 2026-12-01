@@ -408,32 +408,6 @@ svg {
   min-width: 0;
   padding: 0 22px;
 }
-.audio-manager-tabs {
-  display: flex;
-  gap: 8px;
-  width: fit-content;
-  max-width: 100%;
-  margin: 0 0 18px;
-  padding: 4px;
-  background: #eef2f8;
-  border-radius: 11px;
-}
-.audio-manager-tabs button {
-  padding: 9px 16px;
-  color: #64748b;
-  background: transparent;
-  border: 0;
-  border-radius: 8px;
-  font: inherit;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.audio-manager-tabs button.active {
-  color: #243b5a;
-  background: #fff;
-  box-shadow: 0 2px 6px #20365514;
-}
 .audio-policy-note {
   margin: 0 0 16px;
   padding: 11px 13px;
@@ -1020,15 +994,9 @@ svg {
 .branding-panel > small { display: block; margin: 12px 0; color: #7485a2; line-height: 1.5; }
 .branding-panel .form-inline { margin-top: 16px; }
 .branding-panel .form-inline button { margin-left: 0; }
-.general-settings-panel button { min-height: 42px; min-width: 150px; }
-.general-settings-panel .form-inline { gap: 10px; }
-.general-settings-panel .form-inline button { margin-left: 0; }
-.updater-message { margin: 8px 0 14px !important; color: #596b84 !important; }
-.updater-downloaded { color: #157347 !important; }
 .updater-error { color: #b42318 !important; }
 .update-progress { width: 100%; height: 9px; margin: 0 0 16px; overflow: hidden; background: #e9eef5; border-radius: 999px; }
 .update-progress span { display: block; height: 100%; background: #2675ed; border-radius: inherit; transition: width .2s ease; }
-.updater-panel .setting-readonly { padding-top: 0; }
 .schedule-cancel {
   margin-inline-start: 8px;
 }
@@ -1786,48 +1754,92 @@ svg {
 }
 
 
-/* Settings page tabs */
+/* Shared cards, tabs, and controls for Settings and Audio Manager. */
 .settings-tabs {
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
-  width: 100%;
   margin: 0 0 16px;
   padding: 4px;
-  overflow-x: auto;
   background: var(--brand-grey);
   border: 1px solid #e3e7f1;
-  border-radius: 9px;
-  scrollbar-width: thin;
+  border-radius: 10px;
 }
 .settings-tabs button {
-  flex: 0 0 auto;
-  min-height: 36px;
-  padding: 7px 14px;
-  color: #5c6f8a;
+  flex: 1 0 auto;
+  min-height: 40px;
+  padding: 7px 12px;
+  color: #40516d;
   background: transparent;
   border: 1px solid transparent;
   border-radius: 7px;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
-  transition: color 120ms ease, background 120ms ease, box-shadow 120ms ease;
 }
 .settings-tabs button:hover { color: var(--brand-purple); background: #ffffffa8; }
-.settings-tabs button.active {
+.settings-tabs button[aria-selected="true"] {
   color: var(--brand-purple);
   background: var(--brand-white);
-  border-color: #e3e7f1;
-  box-shadow: 0 1px 3px #251d5110;
+  border-color: #dbe3ef;
+  box-shadow: inset 0 -2px #287eff;
   font-weight: 600;
 }
-.settings-tabs button:focus-visible {
-  outline: 2px solid var(--brand-blue);
-  outline-offset: 1px;
+.form-surface {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  color: #34435a;
+  overflow-wrap: anywhere;
 }
-.settings-tab-panel { min-width: 0; }
-.settings-tab-panel > .form-panel { margin-top: 0; }
-.settings-tab-panel select,
-.audio-manager-page .form-panel select {
+.form-surface > .panel,
+.playlists-page .playlist-grid > .panel {
+  min-width: 0;
+  margin: 0;
+  padding: clamp(14px, 2.4vw, 22px);
+  color: #34435a;
+  background: var(--brand-white);
+  border: 1px solid #dce3ed;
+  border-radius: 12px;
+  box-shadow: none;
+}
+.form-surface > .panel h3 {
+  margin: 0 0 4px;
+  color: var(--brand-purple);
+  font-size: 17px;
+  line-height: 1.35;
+}
+.form-surface .panel p {
+  margin: 0 0 12px;
+  color: #52647f;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.form-surface .panel p:last-child { margin-bottom: 0; }
+.form-surface small {
+  display: block;
+  margin: 8px 0;
+  color: #52647f;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.form-surface .settings-error { color: #a52319; }
+.form-surface .google-panel > p:first-of-type {
+  padding: 0;
+  background: transparent;
+  border: 0;
+}
+.form-surface :is(.settings-field, .form-panel > label:not(.checkline), .google-settings-section > label, .time-control, .date-control) {
+  display: grid;
+  gap: 6px;
+  margin: 12px 0 6px;
+  color: #34435a;
+  font-size: 13px;
+  font-weight: 500;
+}
+.form-surface .form-panel .checkline { margin: 12px 0 0; }
+.form-surface .checkline + small { margin: 2px 0 12px 24px; }
+.form-surface input[type="checkbox"] { accent-color: #287eff; }
+.form-surface :is(input:not([type="checkbox"], [type="range"], [type="file"], .date-field-picker), select) {
   width: 100%;
   max-width: 590px;
   min-width: 0;
@@ -1838,98 +1850,275 @@ svg {
   border: 1px solid #dce3ed;
   border-radius: 8px;
   font-family: inherit;
-  font-size: inherit;
+  font-size: 13px;
+  font-weight: 400;
   outline: none;
 }
-.audio-manager-page .form-panel select {
-  font-size: 1rem;
-  font-weight: 400;
-}
-.audio-manager-page .ad-time-entry { flex-wrap: wrap; }
-.settings-tab-panel select:focus,
-.settings-tab-panel .google-panel select:focus-visible,
-.audio-manager-page .form-panel select:focus {
+.form-surface :is(input:not([type="checkbox"], [type="range"], [type="file"], .date-field-picker), select):hover:not(:disabled) { border-color: #9cacc2; }
+.form-surface :is(input:not([type="checkbox"], [type="range"], [type="file"], .date-field-picker), select):focus {
   border-color: #438bfa;
   box-shadow: 0 0 0 3px #438bfa20;
   outline: none;
 }
-.settings-tab-panel button.primary,
-.settings-tab-panel button.subtle {
+.form-surface :is(input, select)[aria-invalid="true"] { border-color: #b42318; }
+.form-surface :is(input, select):disabled { color: #53647d; background: #f0f3f8; cursor: not-allowed; }
+.form-surface .google-action-row select { min-width: 0; }
+.form-surface .time-control .time-field select {
+  height: 42px;
+  padding: 0 5px;
+}
+.form-surface :is(button.primary, button.subtle, button.outline, button.danger, button.icon-btn) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 9px;
-  min-width: 150px;
+  gap: 8px;
   min-height: 42px;
-  padding: 8px 16px;
-  border: 1px solid;
-  border-radius: 9px;
+  max-width: 100%;
+  padding: 8px 14px;
+  color: #34435a;
+  background: var(--brand-white);
+  border: 1px solid #ccd8e8;
+  border-radius: 8px;
   font-family: inherit;
   font-size: 13px;
   font-weight: 500;
-  line-height: 1.4;
+  line-height: 1.35;
   text-align: center;
-  transition: color 120ms ease, background 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+  white-space: normal;
 }
-.settings-tab-panel button.primary {
-  color: #fff;
-  background: #287eff;
-  border-color: #287eff;
+.form-surface :is(button.subtle, button.outline, button.icon-btn):hover:not(:disabled) { background: #f1f5fb; border-color: #9cacc2; }
+.form-surface button.primary { color: #fff; background: #1664cf; border-color: #1664cf; }
+.form-surface button.primary:hover:not(:disabled) { background: #1054b2; border-color: #1054b2; }
+.form-surface button.danger { color: #a52319; background: #fff; border-color: #e7b6b0; }
+.form-surface button.danger:hover:not(:disabled) { background: #fff0ee; border-color: #cb7e76; }
+.form-surface button:disabled { opacity: .6; cursor: not-allowed; }
+.form-surface :is(button, summary, input[type="checkbox"], input[type="range"], a):focus-visible,
+.settings-tabs button:focus-visible { outline: 2px solid #1664cf; outline-offset: 2px; }
+.form-surface :is(.form-inline, .settings-actions, .spotify-connection-actions, .google-connection-actions) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-block: 8px;
+  color: #52647f;
+  font-size: 13px;
 }
-.settings-tab-panel button.primary:hover:not(:disabled) {
-  color: #fff;
-  background: #126ce9;
-  border-color: #126ce9;
+.form-surface :is(.form-inline, .settings-actions, .spotify-connection-actions, .google-connection-actions) button { margin: 0; }
+.form-surface :is(.google-import-row, .google-review-actions) { justify-content: flex-start; }
+.form-surface .google-import-row small { flex: 0 1 220px; }
+.form-surface :is(.spotify-connection-layout, .google-connection-layout) { margin-block: 12px; }
+.form-surface .settings-advanced {
+  min-width: 0;
+  margin-block: 12px;
+  padding: 10px 12px;
+  background: #f7f9fc;
+  border: 1px solid #e2e8f1;
+  border-radius: 8px;
+  font-size: 13px;
 }
-.settings-tab-panel button.subtle {
+.settings-advanced summary { color: #34435a; cursor: pointer; font-weight: 500; }
+.settings-advanced[open] summary { margin-bottom: 8px; }
+.form-surface .settings-detail-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  padding: 10px 0;
+  border-top: 1px solid #e2e8f1;
+}
+.settings-detail-row > div:first-child { display: grid; justify-items: start; gap: 4px; min-width: 0; font-size: 13px; }
+.settings-detail-row > div:first-child > span:not(.settings-status) { color: #52647f; }
+.settings-detail-row .settings-actions { margin: 0; }
+.form-surface .settings-status {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 100%;
+  margin-block: 3px;
+  padding: 4px 9px;
   color: #40516d;
-  background: #fff;
-  border-color: #dbe3ef;
+  background: #edf1f7;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
 }
-.settings-tab-panel button.subtle:hover:not(:disabled) {
-  color: #1d2b44;
-  background: #f6f8fc;
-  border-color: #c8d4e4;
+.settings-status::before {
+  content: "";
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
 }
-.settings-tab-panel button.primary:focus-visible,
-.settings-tab-panel button.subtle:focus-visible {
-  outline: 2px solid #438bfa;
-  outline-offset: 2px;
+.form-surface .settings-status[data-tone="success"] { color: #166140; background: #e5f5ec; }
+.form-surface .settings-status[data-tone="pending"] { color: #794b0d; background: #fff2d9; }
+.form-surface .settings-status[data-tone="error"] { color: #a52319; background: #fceae7; }
+.form-surface .csv-format-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
+
+@media (max-width: 640px) {
+  .settings-tabs button { flex: 1 1 115px; }
+  .form-surface .branding-upload-grid { grid-template-columns: minmax(0, 1fr); gap: 12px; }
 }
-.settings-tab-panel button.primary:disabled,
-.settings-tab-panel button.subtle:disabled {
-  cursor: not-allowed;
-  opacity: 0.65;
+
+.form-surface .card-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 16px;
 }
-.settings-tab-panel button.primary:disabled {
-  color: #fff;
-  background: #287eff;
-  border-color: #287eff;
+.form-surface .card-heading > div { flex: 1 1 220px; min-width: 0; }
+.audio-manager-panel .schedule-list { margin-top: 12px; }
+.audio-library-item,
+.audio-manager-panel .audio-schedule-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  min-height: 0;
+  padding: 12px 0;
+  border-bottom: 1px solid #e2e8f1;
 }
-.settings-tab-panel button.subtle:disabled {
-  color: #40516d;
-  background: #fff;
-  border-color: #dbe3ef;
+.audio-library-item:last-child,
+.audio-manager-panel .audio-schedule-row:last-child { border-bottom: 0; padding-bottom: 0; }
+.audio-file-info { flex: 1 1 180px; min-width: 0; }
+.audio-file-info > b { display: block; font-size: 14px; }
+.audio-file-info > span:not(.settings-status) { display: block; margin-top: 3px; color: #52647f; font-size: 12px; }
+.audio-volume {
+  display: grid;
+  flex: 1 1 136px;
+  gap: 3px;
+  max-width: 192px;
+  min-width: 0;
+  color: #34435a;
+  font-size: 13px;
+  font-weight: 500;
 }
-.settings-tab-panel .form-inline button { margin-left: 0; }
-.settings-tab-panel .google-import-row { justify-content: flex-start; }
-#settings-panel-spotify .form-inline > span:nth-child(2) { flex: 0 1 auto; }
-.settings-tab-panel .google-action-row .google-status { flex: 0 1 auto; }
-.settings-tab-panel .google-import-row small { flex: 0 1 220px; }
-.settings-tab-panel .google-review-actions { justify-content: flex-start; }
-.settings-tab-panel .spotify-connection-layout { display: grid; gap: 12px; }
-.settings-tab-panel .spotify-connection-status { display: flex; align-items: center; gap: 10px; min-width: 0; color: #5c6f8a; font-size: 13px; }
-.settings-tab-panel .spotify-connection-status > span:last-child { min-width: 0; overflow-wrap: anywhere; }
-.settings-tab-panel .lan-remote-actions,
-.settings-tab-panel .spotify-connection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.settings-tab-panel .lan-remote-actions button,
-.settings-tab-panel .spotify-connection-actions button { margin: 0; }
-.settings-tab-panel .google-connection-layout { display: grid; gap: 12px; margin-top: 12px; }
-.settings-tab-panel .google-connection-status { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.settings-tab-panel .google-connection-status .google-status { flex: 0 1 auto; }
-.settings-tab-panel .google-connection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.settings-tab-panel .google-connection-actions button { margin: 0; }
-.settings-tab-panel .google-csv-panel { margin-top: 0; }
+.audio-manager-panel .form-panel .audio-volume input {
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: #1664cf;
+}
+.audio-manager-panel .audio-row-actions { margin: 0; }
+.audio-manager-panel .audio-schedule-row .schedule-name { flex: 1 1 160px; }
+.form-surface button.icon-btn { flex: 0 0 42px; width: 42px; padding: 0; }
+.audio-manager-panel .ad-time-entry { flex-wrap: wrap; }
+.audio-manager-panel .ad-time-entry .time-control { margin: 0; }
+.audio-manager-panel .two-fields > label,
+.audio-manager-panel .form-field > label {
+  color: #34435a;
+  font-size: 13px;
+  font-weight: 500;
+}
+.audio-manager-panel .form-panel > .toggle-label { margin-block: 10px 4px; }
+.audio-manager-panel .ad-selection { min-width: 0; margin-block: 12px; padding: 10px 12px; }
+.audio-manager-panel .ad-selection label { font-size: 13px; }
+.audio-manager-panel .ad-selection input { flex: 0 0 auto; }
+:is(.audio-manager-panel, .standard-page) .empty { gap: 4px; padding: 12px 0 0; align-items: flex-start; text-align: left; }
+:is(.audio-manager-panel, .standard-page) .empty .square-icon { display: none; }
+:is(.audio-manager-panel, .standard-page) .empty b { font-size: 13px; }
+.audio-edit-dialog { width: min(480px, calc(100% - 32px)); border: 1px solid #dce3ed; border-radius: 12px; }
+.audio-edit-dialog:not([open]) { display: none; }
+.audio-edit-dialog::backdrop { background: #10203b55; }
+.audio-edit-dialog .dialog-head { margin-bottom: 12px; }
+@media (max-width: 640px) {
+  .audio-manager-panel .audio-file-info { flex-basis: 100%; }
+  .audio-manager-panel .audio-row-actions { flex: 1 1 100%; }
+  .audio-manager-panel .two-fields { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+}
+
+.standard-page > .page-heading { margin-bottom: 0; }
+.schedule-page .schedule-list { margin-top: 12px; }
+.schedule-page .schedule-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 16px;
+  min-height: 0;
+  padding: 12px 0;
+  border-bottom-color: #e2e8f1;
+}
+.schedule-page .exception-entry { grid-template-columns: minmax(0, 1fr) auto; }
+.schedule-page .schedule-entry:last-child { border-bottom: 0; padding-bottom: 0; }
+.schedule-page .schedule-entry .settings-actions { margin: 0; }
+.schedule-page .schedule-name, .schedule-when { font-size: 13px; }
+.schedule-when b, .schedule-when span { display: block; }
+.schedule-page .schedule-name > span:not(.settings-status), .schedule-when span {
+  margin-top: 4px;
+  color: #52647f;
+  font-size: 12px;
+}
+.schedule-editor {
+  display: block;
+  border: 1px solid #dce3ed;
+  border-radius: 12px;
+}
+.schedule-editor .dialog-head { margin-bottom: 12px; }
+.schedule-editor > label:not(.checkline), .schedule-editor .two-fields > label {
+  margin: 12px 0 6px;
+  color: #34435a;
+  font-size: 13px;
+}
+.schedule-editor .checkline { margin-block: 10px; }
+.playlists-page .playlist-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 365px), 1fr));
+}
+.playlists-page .playlist-card {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.playlists-page .playlist-card .grow { flex: 1 1 110px; }
+.playlists-page .playlist-art-fallback { display: grid; place-items: center; margin: 0; }
+.playlists-page .playlist-art:not(.playlist-art-failed) + .playlist-art-fallback { display: none; }
+.playlists-page .playlist-card .grow span { color: #52647f; }
+.playlists-page button[aria-pressed="true"]:disabled {
+  background: #edf3fb;
+  opacity: 1;
+}
+.log-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+.log-filters .settings-field { flex: 1 1 142px; min-width: 0; margin: 0; }
+.log-filters .settings-field:first-child { flex: 2 1 230px; }
+.log-entry {
+  display: grid;
+  grid-template-columns: minmax(140px, 170px) minmax(76px, max-content) minmax(0, 1fr);
+  align-items: start;
+  justify-items: start;
+  gap: 6px 12px;
+  padding: 10px 0;
+  border-top: 1px solid #e2e8f1;
+  font-size: 13px;
+}
+.log-entry time { padding-block: 4px; color: #52647f; font-size: 12px; font-variant-numeric: tabular-nums; }
+.log-entry .settings-status { margin: 0; }
+.log-message { min-width: 0; padding-block: 2px; white-space: pre-wrap; }
+.about-identity { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.about-identity .app-mark { margin: 0; background: #f7f9fc; border: 1px solid #e2e8f1; border-radius: 12px; }
+.about-identity img { width: 100%; height: 100%; padding: 8px; object-fit: contain; }
+.about-version { margin-top: 4px; }
+.about-doc-link { display: inline-flex; align-items: center; gap: 6px; color: #1664cf; font-size: 13px; }
+
+@media (max-width: 640px) {
+  .schedule-page .schedule-entry { grid-template-columns: minmax(0, 1fr) auto; }
+  .schedule-page .schedule-when { grid-row: 2; }
+  .schedule-page .schedule-entry .settings-actions { grid-area: 1 / 2 / span 2; }
+  .schedule-page .exception-entry .settings-actions { grid-row: 1; }
+  .log-entry { grid-template-columns: 1fr auto; }
+  .log-message { grid-column: 1 / -1; }
+}
 
 .client-assignments {
   display: grid;
