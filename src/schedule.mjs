@@ -1,3 +1,5 @@
+import { formatLocalDateTime as formatDateTime, formatSpecialHoursName } from '../remote-client/date-format.mjs';
+
 const dayIndex = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 };
 const minute = value => { const [h, m] = value.split(':').map(Number); return h * 60 + m; };
 /** Detects recurring weekly overlaps, including overnight and Sunday→Monday intervals. */
@@ -21,20 +23,31 @@ export function validateSchedule(s) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(s.date) || Number.isNaN(parsed.getTime()) || localDateKey(parsed) !== s.date) return 'Select a valid specific date.';
     if (!['never', 'daily', 'weekly', 'monthly', 'yearly'].includes(s.repeat || 'never')) return 'Select a valid repeat option.';
   } else if (!s.days.length) return 'Select at least one day.';
-  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(s.start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.end)) return 'Enter valid 24-hour start and end times.';
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(s.start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.end)) return 'Choose valid start and end times.';
   if (s.start === s.end) return 'Start and end times cannot be the same.';
   if (s.days.some(d => dayIndex[d] === undefined)) return 'Schedule contains an invalid day.';
   return null;
 }
 
-const dayNames = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
 const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const monthNames = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 export function formatLocalDateTime(date) {
-  const pad = n => String(n).padStart(2, '0');
-  return `${dayNames[date.getDay()]} ${pad(date.getDate())} ${monthNames[date.getMonth()]} ${date.getFullYear()} @ ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return formatDateTime(date, { weekday: true });
 }
-/** Resolve the next recurring schedule start using the computer's local zone rules. */
+export function dashboardNextAction(settings, schedules, exceptions, now) {
+  const enabled = settings.schedulerEnabled === true;
+  const next = enabled ? nextScheduledAction(schedules, now, exceptions) : null;
+  const name = formatSpecialHoursName(next?.schedule.name || "");
+  return {
+    name,
+    at: next?.at.toISOString() ?? null,
+    title: next ? formatLocalDateTime(next.at) : enabled ? "No upcoming scheduled action" : "Scheduler disabled",
+    description: next
+      ? `${name}  |  ${next.boundary}${!settings.defaultPlaylist && next.exception?.type === "replace" ? "  |  date replacement" : ""}`
+      : enabled ? "Configure a schedule to get started" : "Enable the scheduler in Settings to run actions",
+  };
+}
+
+/** Resolve the next scheduled boundary using the computer's local zone rules. */
 export function nextScheduledAction(schedules, now = new Date(), exceptions = []) {
   const candidates = [];
   for (const schedule of schedules || []) {
@@ -42,7 +55,7 @@ export function nextScheduledAction(schedules, now = new Date(), exceptions = []
     const recurrenceHorizon = schedule.date ? ((schedule.repeat || 'never') === 'yearly' ? 1462 : (schedule.repeat || 'never') === 'monthly' ? 63 : (schedule.repeat || 'never') === 'never' ? 1 : 8) : 8;
     const anchorOffset = schedule.date ? Math.max(0, Math.ceil((new Date(`${schedule.date}T00:00:00`) - new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000)) : 0;
     const horizon = Math.min(36500, anchorOffset + recurrenceHorizon);
-    for (let offset = 0; offset < horizon; offset++) {
+    for (let offset = schedule.end <= schedule.start ? -1 : 0; offset < horizon; offset++) {
       const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
       if (schedule.dates && !schedule.dates.includes(localDateKey(date))) continue;
       const day = weekdayNames[date.getDay()];

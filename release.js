@@ -42,9 +42,14 @@ async function release() {
 
     const version = await ask(`Enter ${appName} version (example: 1.0.1): `);
 
-    if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version.trim())) {
+    const versionPattern = choice.trim() === "2"
+      ? /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+      : /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+    if (!versionPattern.test(version.trim())) {
       throw new Error("Invalid version format.");
     }
+    const packageVersion = (choice.trim() === "2" ? require("./remote-client/package.json") : require("./package.json")).version;
+    if (version.trim() !== packageVersion) throw new Error(`Version must match ${appName}'s package.json (${packageVersion}).`);
 
     const tag = `${versionPrefix}${version.trim()}`;
     commitMessage =

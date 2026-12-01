@@ -59,3 +59,20 @@ export function saveAdvertisementSchedule(schedules: AdvertisementSchedule[], sc
 }
 export function removeAdvertisementSchedule(schedules: AdvertisementSchedule[], id: string): AdvertisementSchedule[] { return (schedules || []).filter(item => item.id !== id); }
 export function setAdvertisementScheduleEnabled(schedules: AdvertisementSchedule[], id: string, enabled: boolean): AdvertisementSchedule[] { return (schedules || []).map(item => item.id === id ? { ...item, enabled } : item); }
+
+export function advertisementInWindow(schedule: AdvertisementSchedule, at: Date) {
+  const day = advertisementDays[(at.getDay() + 6) % 7];
+  const minute = at.getHours() * 60 + at.getMinutes();
+  return schedule.enabled && schedule.days.includes(day) && minute >= clockMinute(schedule.start) && minute < clockMinute(schedule.end);
+}
+
+const clockMinute = (clock: string) => Number(clock.slice(0, 2)) * 60 + Number(clock.slice(3));
+
+export function fixedAdvertisementDue(schedule: AdvertisementSchedule, at: Date) {
+  if (schedule.type === "weekly") {
+    const clock = String(at.getHours()).padStart(2, "0") + ":" + String(at.getMinutes()).padStart(2, "0");
+    return schedule.times?.includes(clock) === true;
+  }
+  const elapsed = at.getHours() * 60 + at.getMinutes() - clockMinute(schedule.start);
+  return schedule.type === "repeat" && elapsed >= 0 && elapsed % (schedule.repeatIntervalMinutes ?? 0) === 0;
+}

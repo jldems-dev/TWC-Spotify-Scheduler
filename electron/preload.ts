@@ -2,12 +2,23 @@ import { contextBridge, ipcRenderer } from 'electron';
 contextBridge.exposeInMainWorld('twc', {
   load: () => ipcRenderer.invoke('data:load'), save: (data: unknown, replaceDefaultPlaylist = false) => ipcRenderer.invoke('data:save', data, false, replaceDefaultPlaylist), validateSettingsImport: (data: unknown) => ipcRenderer.invoke('data:save', data, true),
   setDefaultPlaylist: (playlistId: string) => ipcRenderer.invoke('spotify:set-default-playlist', playlistId),
-  spotifyConnect: () => ipcRenderer.invoke('spotify:connect'), spotifyStatus: () => ipcRenderer.invoke('spotify:status'),
+  spotifyConnect: (clientId: string) => ipcRenderer.invoke('spotify:connect', clientId), spotifyStatus: () => ipcRenderer.invoke('spotify:status'),
+  spotifyCancelConnect: () => ipcRenderer.invoke('spotify:cancel-connect'),
+  onSpotifyAuthorizationStage: (listener: (stage: "waiting" | "connecting") => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, stage: "waiting" | "connecting") => listener(stage);
+    ipcRenderer.on('spotify:authorization-stage', handler);
+    return () => ipcRenderer.removeListener('spotify:authorization-stage', handler);
+  },
   spotifyDisconnect: () => ipcRenderer.invoke('spotify:disconnect'),
   remoteInstaller: () => ipcRenderer.invoke('lan-remote:installer'),
+  todayPlaylist: () => ipcRenderer.invoke('scheduler:today-playlist'),
   lanRemoteStatus: () => ipcRenderer.invoke('lan-remote:status'),
+  clientSyncAssignment: (target: string) => ipcRenderer.invoke('client-sync:assignment', target),
+  clientSyncAssign: (target: string, assignment: unknown) => ipcRenderer.invoke('client-sync:assign', target, assignment),
+  clientAudioList: () => ipcRenderer.invoke('client-audio:list'),
   revokeLanPairings: () => ipcRenderer.invoke('lan-remote:revoke-pairings'),
-  reportRandomAdvertisementTimes: (entries: [string, number][]) => ipcRenderer.invoke('lan-remote:random-advertisement-times', entries),
+  dispatchScheduledAdvertisement: (schedule: string, id: string, at: number) => ipcRenderer.invoke("advertisements:dispatch", schedule, id, at),
+  reportRandomAdvertisementTimes: (entries: [string, number, string | null][]) => ipcRenderer.invoke('lan-remote:random-advertisement-times', entries),
   configureLanRemote: (enabled: boolean) => ipcRenderer.invoke('lan-remote:configure', enabled),
   onSpotifyHealth: (listener: (status: any) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, status: any) => listener(status);
@@ -47,6 +58,7 @@ contextBridge.exposeInMainWorld('twc', {
   backupUpdateSettings: (patch: unknown) => ipcRenderer.invoke('backup:update-settings', patch),
   backupChooseDestination: () => ipcRenderer.invoke('backup:choose-destination'),
   backupCreate: () => ipcRenderer.invoke('backup:create'),
+  backupDelete: (file: string) => ipcRenderer.invoke('backup:delete', file),
   backupSelectRestore: () => ipcRenderer.invoke('backup:select-restore'),
   backupRestore: (token: string) => ipcRenderer.invoke('backup:restore', token),
   onBackupStatus: (listener: (status: any) => void) => {

@@ -57,6 +57,7 @@ type SpotifyRequestOptions = {
   fetcher?: typeof fetch;
   timeoutMs?: number;
   signal?: AbortSignal;
+  beforeSend?: () => void;
   onRetry?: (attempt: number, status?: number, retryAfter?: string | null) => void | Promise<void>;
   wait?: (milliseconds: number) => Promise<void>;
 };
@@ -70,6 +71,7 @@ export async function requestSpotifyApi(options: SpotifyRequestOptions): Promise
   let transientAttempt = 0;
   for (let authAttempt = 0; authAttempt < 2;) {
     options.signal?.throwIfAborted();
+    options.beforeSend?.();
     let response: Response;
     try {
       response = await fetcher(`https://api.spotify.com/v1${options.endpoint}`, {

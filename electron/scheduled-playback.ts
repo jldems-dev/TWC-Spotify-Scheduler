@@ -59,6 +59,7 @@ type StartPlaybackOptions = {
   transfer: (deviceId: string) => Promise<void>;
   play: (deviceId: string, playlistUri?: string) => Promise<void>;
   playlistUri?: string;
+  activeDeviceOnly?: boolean;
   onDevices?: (devices: SpotifyDevice[], stage: SpotifyDeviceStage) => void | Promise<void>;
   verifyStarted?: boolean;
   transitionTimeoutMs?: number;
@@ -66,6 +67,10 @@ type StartPlaybackOptions = {
   wait?: (milliseconds: number) => Promise<void>;
   onStage?: (stage: SpotifyPlaybackStage) => void | Promise<void>;
 };
+
+export class NoActiveSpotifyDeviceError extends Error {
+  constructor() { super('No controllable Spotify device is active.'); }
+}
 
 const waitForSpotify = (milliseconds: number) => new Promise<void>(resolve => setTimeout(resolve, milliseconds));
 const transientRead = async <T>(request: () => Promise<T>, fallback: T): Promise<T> => {
@@ -87,16 +92,19 @@ export async function startSpotifyPlayback(options: StartPlaybackOptions): Promi
   await options.onDevices?.(devices, 'initial');
 
   const usable = devices.filter(device => typeof device.id === 'string' && device.id.length > 0 && device.is_restricted !== true);
+  const active = usable.find(device => device.is_active === true);
+  if (options.activeDeviceOnly && !active) throw new NoActiveSpotifyDeviceError();
   if (!usable.length) {
     if (devices.length && devices.every(device => device.is_restricted === true)) throw new Error('Spotify has no controllable playback device: every available device is restricted.');
     throw new Error('Spotify returned no available controllable playback device. Make sure Spotify lists the PC in Available Devices, then try again.');
   }
   const currentId = playback?.device?.id;
-  let target = usable.find(device => device.is_active === true)
+  let target = active
     || usable.find(device => device.id === currentId)
     || usable[0];
   let transferred = false;
-  const playlistAlreadyPlaying = (state: SpotifyPlaybackSnapshot | null) => !!state?.is_playing && (!playlistUri || state.context?.uri === playlistUri);
+  const playlistAlreadyPlaying = (state: SpotifyPlaybackSnapshot | null) => !!state?.is_playing &&
+    (!playlistUri || state.context?.uri === playlistUri) && (!options.activeDeviceOnly || state.device?.id === target.id);
   if (playlistAlreadyPlaying(playback)) return { deviceId: target.id!, transferred };
   if (target.is_active !== true) {
     await options.onStage?.('transfer-requested');

@@ -11,7 +11,10 @@ module.exports = {
     ? { electronDist: path.resolve(__dirname, "../node_modules/electron/dist") }
     : {}),
   directories: { app: "remote-client", output: "release-remote" },
-  files: ["main.cjs", "server-address.cjs", "pairing-storage.cjs", "preload.cjs", "connection.html", "connection.css", "connection.js", "client-updater.cjs", "package.json"],
+  extraResources: [
+    { from: "assets", to: "assets", filter: ["branding/twc-stafford-logo.png", "spotify.png", "client-modal.css", "fonts/Poppins-Regular.ttf", "fonts/Poppins-Medium.ttf", "fonts/Poppins-Bold.ttf"] },
+  ],
+  files: ["main.cjs", "server-address.cjs", "pairing-storage.cjs", "preload.cjs", "connection.html", "connection.css", "connection.js", "client-updater.cjs", "audio-service.cjs", "local-spotify.cjs", "dashboard-preload.cjs", "configuration-sync.cjs", "sync.html", "sync.js", "date-format.mjs", "package.json"],
   npmRebuild: false,
   publish: {
     provider: "generic",

@@ -2,21 +2,233 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { access, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import crypto from 'node:crypto';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { runInNewContext } from 'node:vm';
+import { constants, createContext, runInContext, runInNewContext } from 'node:vm';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { schedulesConflict, validateSchedule, formatLocalDateTime, nextScheduledAction, scheduleBoundariesAt, activeQuietSchedules } from './schedule.mjs';
+import { formatCalendarDate, formatClockTime, formatLogDateTimes, parseCalendarDate, parseClockTime } from '../remote-client/date-format.mjs';
 import { ScheduleCoordinator, boundariesAt as schedulerBoundariesAt, boundariesBetween as schedulerBoundariesBetween, activeQuietSchedules as schedulerQuietSchedules } from '../dist-electron/scheduler.js';
 import { validateOAuthCallback, spotifyHttpError, readSpotifyResponse, requestSpotifyApi } from '../dist-electron/spotify-utils.js';
+import { authorizeSpotify, spotifyRedirectUri } from '../dist-electron/spotify-oauth.js';
 import { captureQuietPlayback, quietRestorePlan } from '../dist-electron/quiet-state.js';
 import { activeDeviceId, activePlaybackDeviceName, pauseSpotifyPlayback, playbackCommand, playlistPlaybackCommand, transferPlaybackCommand, shouldLaunchSpotifyDesktop } from '../dist-electron/spotify-playback.js';
 import { RendererAudioActivity } from '../dist-electron/active-audio.js';
 import { findLanNetwork, isLanPeer, LanRemote } from '../dist-electron/lan-remote.js';
 import { LanPairings } from '../dist-electron/lan-pairing.js';
-import { remotePlaybackBlock, remoteScheduleSummary } from '../dist-electron/lan-remote-dashboard.js';
+import { clientUpcomingActions, remotePlaybackBlock, remoteScheduleSummary } from '../dist-electron/lan-remote-dashboard.js';
 import { remotePage, remoteScript, remoteStyles } from '../dist-electron/lan-remote-page.js';
-import { defaultPlaylistSettings, missingPlaybackScopes, sanitizeSpotifyDevices, scheduledPlaylistUri, startScheduledPlayback } from '../dist-electron/scheduled-playback.js';
+import { defaultPlaylistSettings, missingPlaybackScopes, NoActiveSpotifyDeviceError, sanitizeSpotifyDevices, scheduledPlaylistUri, startScheduledPlayback, startSpotifyPlayback } from '../dist-electron/scheduled-playback.js';
+
+describe('Spotify loopback authorization', () => {
+  const clientId = 'a'.repeat(32);
+  const callback = (authorizationUrl, parameters) => {
+    const auth = new URL(authorizationUrl);
+    const target = new URL(spotifyRedirectUri);
+    target.search = new URLSearchParams({ state: auth.searchParams.get('state'), ...parameters }).toString();
+    return fetch(target, { signal: AbortSignal.timeout(2000) });
+  };
+  const expectedToken = { access_token: 'issued-access', refresh_token: 'issued-refresh', expires_in: 3600 };
+  const options = overrides => ({
+    clientId, signal: new AbortController().signal, onStage() {}, timeoutMs: 2000,
+    openBrowser: async url => { await callback(url, { code: 'fixture-code' }); },
+    fetcher: async () => Response.json(expectedToken),
+    ...overrides,
+  });
+
+  it('uses the exact registered redirect and validates state and the PKCE challenge before exchanging a code', async () => {
+    let challenge;
+    const stages = [];
+    const token = await authorizeSpotify(options({
+      openBrowser: async url => {
+        const auth = new URL(url);
+        assert.equal(auth.origin, 'https://accounts.spotify.com');
+        assert.equal(auth.searchParams.get('redirect_uri'), 'http://127.0.0.1:8888/callback');
+        assert.equal(auth.searchParams.get('client_id'), clientId);
+        assert.equal(auth.searchParams.get('code_challenge_method'), 'S256');
+        challenge = auth.searchParams.get('code_challenge');
+        assert.equal((await callback(url, { code: 'wrong', state: 'stale' })).status, 400);
+        assert.equal((await callback(url, { code: 'fixture-code' })).status, 200);
+      },
+      onStage: stage => stages.push(stage),
+      fetcher: async (url, request) => {
+        assert.equal(url, 'https://accounts.spotify.com/api/token');
+        assert.equal(request.body.get('redirect_uri'), spotifyRedirectUri);
+        assert.equal(request.body.get('grant_type'), 'authorization_code');
+        assert.equal(request.body.get('code'), 'fixture-code');
+        assert.equal(crypto.createHash('sha256').update(request.body.get('code_verifier')).digest('base64url'), challenge);
+        return Response.json(expectedToken);
+      },
+    }));
+    assert.deepEqual(token, expectedToken);
+    assert.deepEqual(stages, ['waiting', 'connecting']);
+  });
+
+  it('fails cleanly after denial, malformed callbacks, user cancellation, timeout, browser failure, and bad token responses', async () => {
+    await assert.rejects(authorizeSpotify(options({ clientId: 'invalid' })), /valid Spotify Client ID/);
+    await assert.rejects(authorizeSpotify(options({ openBrowser: async url => { await callback(url, { error: 'access_denied' }); } })), /canceled or denied/);
+    await assert.rejects(authorizeSpotify(options({ openBrowser: async url => { await callback(url, {}); } })), /invalid authorization callback/);
+    const controller = new AbortController();
+    await assert.rejects(authorizeSpotify(options({ signal: controller.signal, openBrowser: async () => controller.abort() })), /authorization canceled/);
+    await assert.rejects(authorizeSpotify(options({ timeoutMs: 40, openBrowser: async () => {} })), /timed out/);
+    await assert.rejects(authorizeSpotify(options({ openBrowser: async () => { throw new Error('browser failure'); } })), /Could not open/);
+    await assert.rejects(authorizeSpotify(options({ fetcher: async () => Response.json({ error: 'invalid_grant' }, { status: 400 }) })), /invalid_grant/);
+    assert.deepEqual(await authorizeSpotify(options()), expectedToken);
+  });
+
+  it('explains a port conflict without opening the browser or choosing another port', async () => {
+    const occupied = createServer();
+    await new Promise((resolve, reject) => { occupied.once('error', reject); occupied.listen(8888, '127.0.0.1', resolve); });
+    try {
+      await assert.rejects(authorizeSpotify(options({ openBrowser: async () => assert.fail('Browser must not open') })), /Port 8888 is already in use/);
+    } finally { await new Promise(resolve => occupied.close(resolve)); }
+    assert.deepEqual(await authorizeSpotify(options()), expectedToken);
+  });
+});
+
+it('restores saved Spotify credentials, refreshes them, and keeps authorization separate from playback availability', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'twc-spotify-ipc-'));
+  const tokenFile = path.join(dir, 'spotify-token.bin');
+  const mainUrl = new URL('../dist-electron/main.js', import.meta.url);
+  const require = createRequire(mainUrl);
+  const source = await readFile(mainUrl, 'utf8');
+  const clientId = 'b'.repeat(32);
+  let clock = Date.now(), refreshMode = 'good', refreshes = 0, browserHolds = false, profileValid = true;
+  let devices = [], playing = false;
+  const commands = [];
+  const key = crypto.randomBytes(32);
+  const safeStorage = {
+    isEncryptionAvailable: () => true, getSelectedStorageBackend: () => 'fixture',
+    encryptString(text) {
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+      const body = Buffer.concat([cipher.update(text, 'utf8'), cipher.final()]);
+      return Buffer.concat([iv, cipher.getAuthTag(), body]);
+    },
+    decryptString(bytes) {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, bytes.subarray(0, 12));
+      decipher.setAuthTag(bytes.subarray(12, 28));
+      return Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString();
+    },
+  };
+  const fetcher = async (url, request) => {
+    const endpoint = new URL(url).pathname;
+    if (endpoint === '/api/token') {
+      const fresh = request.body.get('grant_type') === 'refresh_token';
+      if (fresh) {
+        refreshes++;
+        assert.equal(request.body.get('refresh_token'), 'fixture-refresh');
+        if (refreshMode === 'offline') throw new Error('offline');
+        if (refreshMode === 'revoked') return Response.json({ error: 'invalid_grant' }, { status: 400 });
+      }
+      return Response.json({ access_token: fresh ? 'fixture-refreshed' : 'fixture-access',
+        ...(fresh ? {} : { refresh_token: 'fixture-refresh' }), expires_in: 3600,
+        scope: 'user-read-playback-state user-modify-playback-state' });
+    }
+    if (endpoint === '/v1/me') return Response.json(profileValid ? { id: 'test-user', display_name: 'Test listener' } : null);
+    if (endpoint === '/v1/me/player/devices') return Response.json({ devices });
+    if (endpoint === '/v1/me/playlists') return Response.json({ items: [{ id: 'fixture-playlist', name: 'Fixture playlist' }] });
+    if (endpoint === '/v1/me/player') return Response.json({ is_playing: playing, device: devices[0], item: { name: 'Test track' } });
+    assert.notEqual(request.method, 'GET');
+    commands.push(endpoint);
+    if (endpoint.endsWith('/play')) playing = true;
+    if (endpoint.endsWith('/pause')) playing = false;
+    return new Response(null, { status: 204 });
+  };
+  const drains = [];
+  const startMain = () => {
+    const handlers = new Map();
+    const electron = {
+      app: { getPath: () => dir, getAppPath: () => dir, getVersion: () => '1.0.0',
+        requestSingleInstanceLock: () => true, whenReady: () => new Promise(() => {}), on() {} },
+      ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
+      safeStorage, BrowserWindow: { getAllWindows: () => [] },
+      shell: { openExternal: async raw => {
+        if (browserHolds) return;
+        const auth = new URL(raw);
+        const target = new URL(spotifyRedirectUri);
+        target.search = new URLSearchParams({ code: 'fixture-code', state: auth.searchParams.get('state') });
+        await fetch(target, { signal: AbortSignal.timeout(2000) });
+      } },
+    };
+    const { tick, drain } = runInNewContext(source + '\n({tick: spotifyMonitorTick, drain: async () => { await spotifyHealthInFlight; await storeMutation; }});', {
+      exports: {}, Buffer, process, structuredClone, fetch: fetcher, URL, URLSearchParams, AbortController, AbortSignal,
+      setTimeout, clearTimeout, Date: class extends Date { static now() { return clock; } },
+      require: name => {
+        if (name === 'electron') return electron;
+        if (name === './security-utils') return { ...require(name), isTrustedIpcRequest: () => true };
+        if (name === './spotify-utils') return { ...require(name), requestSpotifyApi: options => requestSpotifyApi({ ...options, fetcher }) };
+        return require(name);
+      },
+    });
+    drains.push(drain);
+    const sender = { isDestroyed: () => false, send() {} };
+    return { invoke: (name, ...args) => handlers.get(name)({ sender }, ...args), tick };
+  };
+  try {
+    const first = startMain();
+    assert.equal((await first.invoke('spotify:status')).connected, false);
+    const pending = first.invoke('spotify:connect', clientId);
+    await assert.rejects(first.invoke('spotify:connect', clientId), /already in progress/);
+    const authorized = await pending;
+    assert.equal(authorized.name, 'Test listener');
+    assert.equal(JSON.stringify(authorized).includes('fixture-access'), false);
+    await first.tick();
+    assert.equal((await first.invoke('spotify:status')).state, 'no-playback-device');
+    const saved = await readFile(tokenFile);
+    assert.equal(saved.includes(Buffer.from('fixture-access')), false);
+
+    const restarted = startMain();
+    assert.equal((await restarted.invoke('spotify:status')).name, 'Test listener');
+    assert.equal(refreshes, 0);
+    clock += 3_601_000;
+    refreshMode = 'offline';
+    assert.equal((await restarted.invoke('spotify:status')).connected, false);
+    assert.deepEqual(await readFile(tokenFile), saved);
+    refreshMode = 'good';
+    assert.equal((await restarted.invoke('spotify:status')).connected, true);
+    assert.equal(JSON.parse(safeStorage.decryptString(await readFile(tokenFile))).refresh_token, 'fixture-refresh');
+
+    devices = [{ id: 'fixture-device', name: 'Fixture device', is_active: true }];
+    await restarted.tick();
+    assert.equal((await restarted.invoke('spotify:playback')).device.name, 'Fixture device');
+    assert.equal((await restarted.invoke('spotify:playlists'))[0].name, 'Fixture playlist');
+    assert.equal((await restarted.invoke('spotify:control', 'play')).is_playing, true);
+    await restarted.invoke('spotify:control', 'next');
+    assert.equal((await restarted.invoke('spotify:control', 'pause')).is_playing, false);
+    assert.deepEqual(commands, ['/v1/me/player/play', '/v1/me/player/next', '/v1/me/player/pause']);
+
+    browserHolds = true;
+    const canceled = restarted.invoke('spotify:connect', clientId);
+    restarted.invoke('spotify:cancel-connect');
+    await assert.rejects(canceled, /authorization canceled/);
+    assert.equal((await restarted.invoke('spotify:status')).name, 'Test listener');
+    browserHolds = false;
+    profileValid = false;
+    const prior = await readFile(tokenFile);
+    await assert.rejects(restarted.invoke('spotify:connect', clientId), /account profile/);
+    assert.deepEqual(await readFile(tokenFile), prior);
+    profileValid = true;
+
+    clock += 3_601_000;
+    refreshMode = 'revoked';
+    assert.equal((await restarted.invoke('spotify:status')).state, 'authentication-required');
+    await assert.rejects(access(tokenFile), { code: 'ENOENT' });
+    refreshMode = 'good';
+    await restarted.invoke('spotify:connect', clientId);
+    await restarted.tick();
+    await restarted.invoke('spotify:disconnect');
+    assert.equal((await restarted.invoke('spotify:status')).connected, false);
+    await restarted.invoke('spotify:connect', clientId);
+    await restarted.tick();
+    assert.equal((await restarted.invoke('spotify:status')).name, 'Test listener');
+  } finally {
+    await Promise.allSettled(drains.map(drain => drain()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it('keeps playback intact on save and uses the latest persisted default at each scheduled start', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'twc-default-playlist-ipc-'));
@@ -114,14 +326,16 @@ describe('LAN Spotify remote', () => {
   it('loads the desktop dashboard without an access code and retries after going offline', async () => {
     const nodes = new Map();
     const element = id => {
-      if (!nodes.has(id)) nodes.set(id, { dataset: {}, addEventListener() {}, setAttribute() {} });
+      if (!nodes.has(id)) nodes.set(id, { dataset: {}, addEventListener(event, callback) { this[event] = callback; }, setAttribute() {} });
       return nodes.get(id);
     };
     let refresh;
     let available = true;
     let requests = 0;
+    let settingsOpened = 0;
     runInNewContext(remoteScript, {
       location: { pathname: '/controller' },
+      clientSettings: { open: async () => { settingsOpened++; } },
       document: { getElementById: element },
       AbortSignal,
       fetch: async (url, options) => {
@@ -138,6 +352,12 @@ describe('LAN Spotify remote', () => {
     assert.equal(element('dashboard').hidden, false);
     assert.equal(element('pair').hidden, true);
     assert.equal(element('disconnect').hidden, true);
+    assert.equal(element('connection-settings').hidden, false);
+    assert.equal(element('brand-name').hidden, false);
+    assert.notEqual(element('header-spotify-mark').hidden, true);
+    assert.match(remotePage, /id="connection-settings"[^>]+aria-label="Connection settings" title="Connection settings"/);
+    element('connection-settings').click();
+    assert.equal(settingsOpened, 1);
     available = false;
     refresh();
     await drawn();
@@ -151,21 +371,34 @@ describe('LAN Spotify remote', () => {
     assert.equal(requests, 3);
   });
 
-  it('restores pairing after PC 1 restarts, retains it offline, and rejects revoked or expired credentials', async t => {
+  it('restores pairing after Client restarts, retains it offline, and rejects revoked or expired credentials', async t => {
     if (!findLanNetwork()) return t.skip('No private IPv4 interface available');
     const folder = await mkdtemp(path.join(os.tmpdir(), 'twc-lan-pairing-'));
     const file = path.join(folder, 'pairings.json');
     let now = Date.now();
     let blocked = null;
+    let dashboardUnavailable = false;
     let remote;
+    const playlistId = 'A'.repeat(22);
+    const playlistChanges = [];
     t.after(async () => { await remote?.close(); await rm(folder, { recursive: true, force: true }); });
     async function start(pairings, port = 0) {
       remote = new LanRemote({
         pairings,
         playback: async () => null,
         blocked: () => blocked,
-        dashboard: async () => ({ spotify: 'connected', blocked }),
+        dashboard: async token => {
+          if (dashboardUnavailable) throw new Error("Temporary storage failure");
+          return { spotify: 'connected', blocked, defaultPlaylist: 'Saved default',
+            ...(token ? { playlists: [{ id: playlistId, name: 'Selected music' }] } : {}) };
+        },
         control: async () => null,
+        changePlaylist: async id => {
+          playlistChanges.push(id);
+          return id === playlistId
+            ? { playback: { is_playing: true, item: { name: 'New track' }, context: { uri: 'spotify:playlist:' + id } } }
+            : { status: 404, error: 'Playlist is no longer available.' };
+        },
       }, port);
       await remote.configure(true);
       assert.equal(remote.status().online, true, remote.status().error);
@@ -186,6 +419,29 @@ describe('LAN Spotify remote', () => {
     assert.equal((await call('pairing.create', paired, 'POST')).status, 401);
     assert.equal((await call('pairing.revoke', access, 'POST')).status, 401);
     assert.equal((await call('playback.getStatus', paired)).status, 200);
+    const playlistRoute = 'playback.playlist?id=' + playlistId;
+    assert.equal((await call(playlistRoute, access, 'POST')).status, 401);
+    assert.equal((await call('playback.playlist?id=invalid', paired, 'POST')).status, 400);
+    assert.equal((await call(playlistRoute, paired)).status, 404);
+    for (const kind of ['Announcement', 'Advertisement']) {
+      blocked = kind + ' playing';
+      assert.equal((await call(playlistRoute, paired, 'POST')).status, 409);
+    }
+    assert.deepEqual(playlistChanges, []);
+    blocked = null;
+    assert.equal((await call('playback.playlist?id=' + 'B'.repeat(22), paired, 'POST')).status, 404);
+    const changed = await call(playlistRoute, paired, 'POST');
+    assert.equal(changed.status, 200);
+    const playback = (await changed.json()).status;
+    assert.equal(playback.playing, true);
+    assert.equal(playback.currentPlaylist, 'Selected music');
+    assert.equal(playback.track, 'New track');
+    assert.equal(playback.defaultPlaylist, 'Saved default');
+    dashboardUnavailable = true;
+    const unavailable = await call('playback.getStatus', paired);
+    assert.equal(unavailable.status, 503);
+    assert.equal((await unavailable.json()).error, "Scheduler dashboard is temporarily unavailable.");
+    dashboardUnavailable = false;
     assert.equal((await call('playback.previous', paired, 'POST')).status, 404);
     blocked = 'Advertisement playing';
     assert.equal((await call('playback.volume?percent=40', paired, 'POST')).status, 409);
@@ -222,7 +478,9 @@ describe('LAN Spotify remote', () => {
     assert.match(remotePage, /id="remote-previous"[^>]+disabled>/);
     assert.doesNotMatch(remotePage, /<(?:span|button)[^>]*>\s*(?:Play|Pause|Previous track|Next track)\s*</i);
     assert.match(remotePage, /class="volume-control"[\s\S]+?lucide-volume2[\s\S]+?type="range" min="0" max="100"/);
-    assert.match(remoteStyles, /@media \(max-width: 700px\)[\s\S]+?\.remote-playback \{[^}]+grid-template-columns: minmax\(0, 1fr\)/);
+    assert.doesNotMatch(remoteStyles, /[.]remote-playback[^}]*grid-template-columns/);
+    assert.match(desktop, /<DashboardStatusUnit label="NEXT SCHEDULED ACTION"/);
+    assert.match(remotePage, /<div class="status-unit"><label>NEXT SCHEDULED ACTION/);
   });
 
   it('renders authenticated remote data and locks browser controls during active audio', async () => {
@@ -241,8 +499,9 @@ describe('LAN Spotify remote', () => {
     let refresh;
     const status = {
       spotify: 'connected', available: true, playing: true, track: 'Track', device: 'PC 2', deviceActive: true,
-      schedulerEnabled: true, defaultPlaylist: 'Default music', todayPlaylists: ['Today music'], supportsVolume: true, volume: 45,
-      timeZone: 'Asia/Manila', nextAction: { description: 'Pause Spotify', name: 'Morning', at: '2026-11-24T00:00:00.000Z' },
+      schedulerEnabled: true, defaultPlaylist: 'Default music', defaultPlaylistTracks: 42,
+      todayPlaylist: { title: 'Today music', detail: 'No exception set' }, supportsVolume: true, volume: 45,
+      timeZone: 'Asia/Manila', nextAction: { title: 'TUE 24/11/2026 @ 8:00 AM', description: 'Morning  |  end', name: 'Morning', at: '2026-11-24T00:00:00.000Z' },
     };
     runInNewContext(remoteScript, {
       document: { getElementById: node },
@@ -267,8 +526,34 @@ describe('LAN Spotify remote', () => {
     assert.equal(node('device').textContent, 'PC 2');
     assert.equal(node('default-playlist').textContent, 'Default music');
     assert.equal(node('today-playlist').textContent, 'Today music');
-    assert.match(node('schedule-action').textContent, /Pause Spotify/);
-    assert.match(node('schedule-time').textContent, /Asia\/Manila/);
+    assert.equal(node('today-playlist-detail').textContent, 'No exception set');
+    status.todayPlaylist = { title: 'Jzl', detail: 'Date exception · Replacement playlist' };
+    refresh();
+    await drawn();
+    assert.equal(node('today-playlist').textContent, 'Jzl');
+    assert.match(node('today-playlist-detail').textContent, /Date exception/);
+    status.todayPlaylist = { title: 'Today music', detail: 'No exception set' };
+    refresh();
+    await drawn();
+    assert.equal(node('today-playlist').textContent, 'Today music');
+    assert.equal(node('today-playlist-detail').textContent, 'No exception set');
+    assert.equal(node('default-playlist-detail').textContent, '42 tracks');
+    assert.equal(node('schedule-action').textContent, status.nextAction.title);
+    assert.equal(node('schedule-time').textContent, status.nextAction.description);
+    status.upcomingActions = [
+      { title: 'TUE 24/11/2026 @ 8:00 AM', description: 'Opening  |  Play announcement', recurrence: 'Tue' },
+      { title: 'TUE 24/11/2026 @ 9:00 AM', description: 'Offers  |  Play advertisement', recurrence: 'Tue, Thu' },
+    ];
+    refresh();
+    await drawn();
+    assert.equal(node('schedule-time').textContent, status.upcomingActions[0].description);
+    assert.equal(node('schedule-details').textContent, 'Tue  |  Asia/Manila');
+    assert.equal(nodes.has('schedule-action-2'), false);
+    status.upcomingActions = [];
+    refresh();
+    await drawn();
+    assert.equal(node('schedule-action').textContent, 'No upcoming scheduled action');
+    assert.equal(node('schedule-details').hidden, true);
     assert.equal(toggle.disabled, false);
     assert.equal(toggle['aria-label'], 'Pause');
     assert.equal(node('remote-pause-icon').hidden, false);
@@ -276,7 +561,6 @@ describe('LAN Spotify remote', () => {
     status.blocked = 'Advertisement playing. Spotify controls are temporarily disabled.';
     refresh();
     await drawn();
-    assert.equal(node('advertisement').hidden, false);
     assert.equal(node('playback-lock').textContent, status.blocked);
     assert.equal(node('playback-lock').hidden, false);
     assert.ok(toggle.disabled && next.disabled);
@@ -320,7 +604,7 @@ describe('LAN Spotify remote', () => {
     assert.equal(node('dashboard').hidden, true);
   });
 
-  it('projects scheduled boundaries and playlist exceptions in PC 1 local time', () => {
+  it('projects scheduled boundaries and playlist exceptions in Client local time', () => {
     const now = new Date(2026, 10, 24, 10, 0);
     const store = {
       settings: { schedulerEnabled: true, defaultPlaylist: 'default' },
@@ -343,19 +627,68 @@ describe('LAN Spotify remote', () => {
       ],
     };
     const summary = remoteScheduleSummary(store, now);
-    assert.deepEqual(summary.nextAction, { description: 'Announcement', name: 'Store announcement', at: new Date(2026, 10, 24, 10, 15).toISOString() });
+    assert.deepEqual(summary.nextAction, {
+      title: 'TUE 24/11/2026 @ 11:00 AM', description: 'Morning music  |  end',
+      name: 'Morning music', at: new Date(2026, 10, 24, 11).toISOString(),
+    });
     assert.equal(summary.defaultPlaylist, 'Default music');
     assert.deepEqual(summary.todayPlaylists, ['Default music']);
     assert.deepEqual(remoteScheduleSummary({ ...store, settings: { schedulerEnabled: true } }, now).todayPlaylists, ['Special music']);
-    assert.equal(remoteScheduleSummary(store, now, new Map([['random', new Date(2026, 10, 24, 10, 10).getTime()]])).nextAction.description, 'Advertisement');
-    store.announcementSchedules = [];
-    assert.equal(remoteScheduleSummary(store, now).nextAction.description, 'Pause Spotify');
     store.settings.defaultPlaylist = 'replacement';
     store.exceptions = [];
     const changed = remoteScheduleSummary(store, now);
     assert.equal(changed.defaultPlaylist, 'Special music');
     assert.deepEqual(changed.todayPlaylists, ['Special music']);
     assert.match(remotePlaybackBlock({ announcement: true, advertisement: true, blocked: true }, false), /Announcement and advertisement/);
+  });
+
+  it('matches saved exceptions at midnight in the Scheduler timezone independently of the default playlist', () => {
+    const store = {
+      settings: { timezone: 'Asia/Manila', defaultPlaylist: 'default' },
+      schedules: [],
+      exceptions: [{ date: '2026-11-27', type: 'replace', playlistId: 'replacement', playlistName: 'Old title' }],
+      playlists: [{ id: 'default', name: 'Punk rock' }, { id: 'replacement', name: 'Jzl' }],
+    };
+    const summaryAt = timestamp => remoteScheduleSummary(store, new Date(timestamp));
+    assert.deepEqual(summaryAt('2026-11-26T15:59:59Z').todayExceptions, []);
+    const midnight = summaryAt('2026-11-26T16:00:00Z');
+    assert.equal(midnight.timeZone, 'Asia/Manila');
+    assert.deepEqual(midnight.todayExceptions, [{ type: 'replace', playlistName: 'Jzl', label: '' }]);
+    assert.equal(midnight.defaultPlaylist, 'Punk rock');
+    assert.deepEqual(midnight.todayPlaylist, { title: 'Jzl', detail: 'Date exception · Replacement playlist' });
+    assert.deepEqual(summaryAt('2026-11-27T16:00:00Z').todayExceptions, []);
+  });
+
+  it('uses the Scheduler display for starts, ends, recurring dates and no action in the host timezone', () => {
+    const cases = [
+      { now: [2026, 10, 26, 8], title: 'THU 26/11/2026 @ 9:00 AM', description: 'Opening  |  start' },
+      { now: [2026, 10, 26, 16], title: 'THU 26/11/2026 @ 5:00 PM', description: 'Opening  |  end' },
+      { now: [2026, 10, 27, 0], title: 'FRI 27/11/2026 @ 1:00 AM', description: 'Overnight  |  end' },
+      { now: [2026, 10, 27, 2], title: 'FRI 27/11/2026 @ 9:00 AM', description: 'Opening  |  start' },
+    ];
+    const schedules = [
+      { id: 'overnight', name: 'Overnight', days: ['Thu'], start: '22:00', end: '01:00', enabled: true },
+      { id: 'opening', name: 'Opening', days: [], date: '2026-11-26', repeat: 'daily', start: '09:00', end: '17:00', enabled: true },
+    ];
+    const script = `
+      import assert from 'node:assert/strict';
+      import { dashboardNextAction } from ${JSON.stringify(new URL('./schedule.mjs', import.meta.url).href)};
+      import { remoteScheduleSummary } from ${JSON.stringify(new URL('../dist-electron/lan-remote-dashboard.js', import.meta.url).href)};
+      const schedules = ${JSON.stringify(schedules)};
+      const store = { settings: { schedulerEnabled: true }, schedules, exceptions: [], playlists: [] };
+      for (const { now, title, description } of ${JSON.stringify(cases)}) {
+        const local = new Date(...now);
+        const summary = remoteScheduleSummary(store, local);
+        assert.equal(summary.timeZone, process.env.TZ);
+        assert.deepEqual(summary.nextAction, dashboardNextAction(store.settings, schedules, [], local));
+        assert.equal(summary.nextAction.title, title);
+        assert.equal(summary.nextAction.description, description);
+      }
+      assert.equal(remoteScheduleSummary({ ...store, schedules: [] }).nextAction.title, 'No upcoming scheduled action');
+      assert.equal(remoteScheduleSummary({ ...store, settings: { schedulerEnabled: false } }).nextAction.title, 'Scheduler disabled');
+    `;
+    for (const TZ of ['Asia/Manila', 'America/Los_Angeles'])
+      execFileSync(process.execPath, ['--input-type=module', '--eval', script], { env: { ...process.env, TZ } });
   });
 
   it('only allows private peers on the listening interface subnet', () => {
@@ -388,8 +721,8 @@ describe('LAN Spotify remote', () => {
     let playbackReads = 0;
     const dashboard = {
       spotify: 'connected', announcement: false, advertisement: false, schedulerEnabled: true, quiet: false,
-      timeZone: 'Asia/Manila', nextAction: { description: 'Start Spotify', name: 'Morning', at: '2026-11-24T00:00:00.000Z' },
-      defaultPlaylist: 'Default music', todayPlaylists: ['Special music'],
+      timeZone: 'Asia/Manila', nextAction: { title: 'TUE 24/11/2026 @ 8:00 AM', description: 'Morning  |  start', name: 'Morning', at: '2026-11-24T00:00:00.000Z' },
+      defaultPlaylist: 'Default music', defaultPlaylistTracks: 42, todayPlaylists: ['Special music'],
     };
     const playback = () => ({
       is_playing: playing,
@@ -425,7 +758,7 @@ describe('LAN Spotify remote', () => {
     const page = await request('/');
     assert.equal(page.status, 200);
     const html = await page.text();
-    for (const heading of ['Current Status', 'Playback Device', 'Next Schedule Action', 'Default Playlist', "Today's Playlist"])
+    for (const heading of ['CURRENT STATUS', 'PLAYBACK DEVICE', 'NEXT SCHEDULED ACTION', 'DEFAULT PLAYLIST', 'TODAY&#x27;S PLAYLIST / EXCEPTION'])
       assert.ok(html.includes(heading));
     assert.match(page.headers.get('content-security-policy'), /frame-ancestors 'none'/);
     assert.match(html, /class="status-card"/);
@@ -434,6 +767,7 @@ describe('LAN Spotify remote', () => {
     assert.equal(theme.status, 200);
     assert.match(await theme.text(), /url\("\/fonts\/Poppins-Regular\.ttf"\)/);
     assert.equal((await request('/fonts/Poppins-Regular.ttf')).headers.get('content-type'), 'font/ttf');
+    assert.equal((await request('/client-modal.css')).headers.get('content-type'), 'text/css; charset=utf-8');
     assert.equal((await request('/branding/twc-stafford-logo.png')).status, 200);
     assert.equal((await request('/brand-logo')).status, 401);
     assert.equal((await request('/brand-logo', { headers })).headers.get('content-type'), 'image/png');
@@ -448,12 +782,12 @@ describe('LAN Spotify remote', () => {
     assert.equal((await request('/api/settings', { headers })).status, 404);
     assert.equal((await request('/api/schedules', { method: 'POST', headers })).status, 404);
     assert.equal((await request('/api/playlists', { method: 'POST', headers })).status, 404);
-    assert.deepEqual(await (await getStatus()).json(), { status: { ...dashboard, available: true, playing: false, track: 'Track — Artist', device: 'PC 2', deviceActive: true, volume: 45, supportsVolume: true, blocked: null } });
+    assert.deepEqual(await (await getStatus()).json(), { status: { ...dashboard, available: true, playing: false, track: 'Track  |  Artist', device: 'PC 2', deviceActive: true, volume: 45, supportsVolume: true, blocked: null } });
     dashboard.todayPlaylists = ['Updated playlist'];
-    dashboard.nextAction.description = 'Announcement';
+    dashboard.nextAction.description = 'Morning  |  end';
     const updated = (await (await getStatus()).json()).status;
     assert.deepEqual(updated.todayPlaylists, ['Updated playlist']);
-    assert.equal(updated.nextAction.description, 'Announcement');
+    assert.equal(updated.nextAction.description, 'Morning  |  end');
     assert.equal(playbackReads, 1);
     assert.deepEqual(commands, []);
 
@@ -525,12 +859,12 @@ describe('encrypted application backups', () => {
     const protectKey = key => { const iv = crypto.randomBytes(12), cipher = crypto.createCipheriv('aes-256-gcm', master, iv), ciphertext = Buffer.concat([cipher.update(key), cipher.final()]); return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]); };
     const unprotectKey = wrapped => { const decipher = crypto.createDecipheriv('aes-256-gcm', master, wrapped.subarray(0, 12)); decipher.setAuthTag(wrapped.subarray(12, 28)); return Buffer.concat([decipher.update(wrapped.subarray(28)), decipher.final()]); };
     const encodeArchive = plain => { const key = crypto.randomBytes(32), wrapped = protectKey(key), iv = crypto.randomBytes(12), cipher = crypto.createCipheriv('aes-256-gcm', key, iv), encrypted = Buffer.concat([cipher.update(plain), cipher.final()]), header = Buffer.concat([Buffer.from('TWCSBKP1'), Buffer.alloc(4), wrapped, iv, cipher.getAuthTag()]); header.writeUInt32BE(wrapped.length, 8); return Buffer.concat([header, encrypted]); };
-    const service = new BackupService({ userData, defaultDirectory: destination, configFile: path.join(userData, 'backup-settings.json'), appVersion: 'test-1.0', protectKey, unprotectKey,
+    const createService = () => new BackupService({ userData, defaultDirectory: destination, configFile: path.join(userData, 'backup-settings.json'), appVersion: 'test-1.0', protectKey, unprotectKey,
       ...(availableSpace === undefined ? {} : { availableSpace: async () => availableSpace }),
       getOverrides: async () => { const value = JSON.parse(await readFile(path.join(userData, 'scheduler-data.json'), 'utf8')); return { 'scheduler-data.json': Buffer.from(JSON.stringify({ ...value, logs: [] })) }; },
       validateSnapshot: (bytes, paths) => { const value = JSON.parse(bytes.toString()); for (const item of value.announcements || []) if (!paths.includes(`announcements/${item.file}`)) throw new Error('A referenced announcement audio file is missing.'); },
       validateStore: bytes => { const parsed = JSON.parse(bytes.toString()); assert.ok(Array.isArray(parsed.schedules)); }, log: async () => {} });
-    return { base, userData, destination, saved, service, encodeArchive };
+    return { base, userData, destination, saved, service: createService(), createService, encodeArchive };
   };
   it('creates a unique encrypted backup with settings, ledgers, audio, and branding but excludes application logs', async () => {
     const ctx = await setup();
@@ -622,7 +956,7 @@ describe('encrypted application backups', () => {
       assert.equal(await access(third.file).then(() => true, () => false), true);
     } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
   });
-  it('applies weekly and daily automatic backup intervals without running early', async () => {
+  it('preserves the weekly automatic backup interval', async () => {
     const ctx = await setup();
     try {
       await ctx.service.initialize();
@@ -632,9 +966,91 @@ describe('encrypted application backups', () => {
       ctx.service.settings.lastSuccessfulAt = new Date(now - 6 * 24 * 60 * 60 * 1000).toISOString();
       await ctx.service.checkAutomaticSchedule(now);
       assert.equal(ctx.service.status().settings.history.length, 0);
-      ctx.service.settings.frequency = 'daily';
+      ctx.service.settings.lastSuccessfulAt = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
       await ctx.service.checkAutomaticSchedule(now);
       assert.equal(ctx.service.status().settings.history.filter(item => item.reasonType === 'automatic' && item.status === 'complete').length, 1);
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('persists the local daily backup time and runs at most once per date across restarts', async () => {
+    const ctx = await setup();
+    const restarted = ctx.createService();
+    try {
+      assert.equal(ctx.service.status().settings.dailyTime, '02:00');
+      await assert.rejects(ctx.service.updateSettings({ dailyTime: '24:00' }), /valid daily backup time/);
+      await ctx.service.updateSettings({ dailyTime: '14:37' });
+      const year = new Date().getFullYear() + 1;
+      const due = new Date(year, 0, 10, 14, 37);
+      ctx.service.settings.enabled = true;
+      await ctx.service.checkAutomaticSchedule(+due - 1);
+      assert.equal(ctx.service.status().settings.history.length, 0);
+      await Promise.all([ctx.service.checkAutomaticSchedule(+due), ctx.service.checkAutomaticSchedule(+due)]);
+      assert.equal(ctx.service.status().settings.history.length, 1);
+      await ctx.service.stop();
+
+      await restarted.initialize();
+      assert.equal(restarted.status().settings.dailyTime, '14:37');
+      await restarted.checkAutomaticSchedule(+new Date(year, 0, 10, 23));
+      assert.equal(restarted.status().settings.history.length, 1);
+      await restarted.checkAutomaticSchedule(+new Date(year, 0, 11, 14, 37));
+      assert.deepEqual(restarted.status().settings.history.map(item => item.reasonType), ['automatic', 'automatic']);
+    } finally { await restarted.stop(); await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('records a failed daily occurrence without retrying it later the same day', async () => {
+    const ctx = await setup(1);
+    try {
+      ctx.service.settings.enabled = true;
+      const year = new Date().getFullYear() + 1;
+      const due = new Date(year, 0, 10, 2);
+      await ctx.service.checkAutomaticSchedule(+due);
+      await ctx.service.checkAutomaticSchedule(+new Date(year, 0, 10, 12));
+      assert.equal(ctx.service.status().settings.lastAttemptAt, due.toISOString());
+      const history = ctx.service.status().settings.history;
+      assert.equal(history.length, 1);
+      assert.equal(history[0].status, 'failed');
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('deletes only the selected archive, reconciles missing files, and still applies retention', async () => {
+    const ctx = await setup();
+    try {
+      await ctx.service.updateSettings({ retention: 2 });
+      const first = await ctx.service.createBackup();
+      const second = await ctx.service.createBackup();
+      await assert.rejects(ctx.service.deleteBackup(path.join(ctx.destination, 'untracked.twcbak')), /no longer in Backup History/);
+      assert.equal(await ctx.service.deleteBackup(first.file), true);
+      await assert.rejects(access(first.file), { code: 'ENOENT' });
+      await access(second.file);
+      assert.deepEqual(ctx.service.status().settings.history.map(item => item.file), [second.file]);
+      await rm(second.file);
+      assert.equal(await ctx.service.deleteBackup(second.file), false);
+      const oldest = await ctx.service.createBackup();
+      const latest = await ctx.service.createBackup();
+      const update = await ctx.service.createBackup('pre-update', { force: true });
+      assert.equal(update.reasonType, 'pre-update');
+      await assert.rejects(access(oldest.file), { code: 'ENOENT' });
+      assert.deepEqual(ctx.service.status().settings.history.map(item => item.file), [latest.file, update.file]);
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('blocks deletion during backup and restore and rejects files outside the current folder or non-files', async () => {
+    const ctx = await setup();
+    try {
+      const original = await ctx.service.createBackup();
+      const pending = ctx.service.createBackup('pre-update', { force: true });
+      await assert.rejects(ctx.service.deleteBackup(original.file), /current backup operation/);
+      const update = await pending;
+      const selected = await ctx.service.selectRestoreFile(async () => original.file);
+      const restore = ctx.service.restore(selected.token, async () => {
+        await assert.rejects(ctx.service.deleteBackup(update.file), /current backup operation/);
+      });
+      await restore;
+      await access(update.file);
+      await ctx.service.setDestination(path.join(ctx.base, 'new-backups'));
+      await assert.rejects(ctx.service.deleteBackup(original.file), /configured backup folder/);
+      await access(original.file);
+      const backup = await ctx.service.createBackup();
+      await rm(backup.file);
+      await mkdir(backup.file);
+      await assert.rejects(ctx.service.deleteBackup(backup.file), /not a regular file/);
+      assert.ok(ctx.service.status().settings.history.some(item => item.file === backup.file));
     } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
   });
   it('reports insufficient destination space and does not publish a valid backup', async () => {
@@ -880,16 +1296,40 @@ import { parseBusinessHours, importHoursAsSchedules, resolveGoogleImportPlan, de
 import { normalizeBusinessTime } from './google-hours.mjs';
 import { parseBusinessHoursCsv, businessHoursCsvTemplates } from './business-hours-csv.mjs';
 const s = (id, days, start, end) => ({ id, days, start, end, enabled: true });
+it('round-trips stored clock times through 12-hour display, including midnight and noon', () => {
+  assert.equal(formatClockTime('00:00'), '12:00 AM');
+  assert.equal(formatClockTime('12:00'), '12:00 PM');
+  assert.equal(formatClockTime('09:00'), '9:00 AM');
+  assert.equal(formatClockTime('23:59'), '11:59 PM');
+  for (let hour = 0; hour < 24; hour++) for (let minute = 0; minute < 60; minute++) {
+    const stored = [hour, minute].map(value => String(value).padStart(2, '0')).join(':');
+    assert.equal(parseClockTime(formatClockTime(stored)), stored);
+  }
+  assert.equal(parseClockTime('13:00 PM'), null);
+  assert.equal(parseClockTime('09:60 AM'), null);
+  assert.equal(formatLogDateTimes('Scheduled local 2026-11-27 00:00; window 09:00-17:30; already 12:00 PM.'),
+    'Scheduled local 27/11/2026 12:00 AM; window 9:00 AM – 5:30 PM; already 12:00 PM.');
+});
 describe('Google Business Profile hours import', () => {
+  it('parses day-first dates without swapping month and day or accepting impossible dates', () => {
+    assert.equal(parseCalendarDate('05/01/2027'), '2027-01-05');
+    assert.equal(parseCalendarDate('29/02/2028'), '2028-02-29');
+    assert.equal(parseCalendarDate('29/02/2027'), null);
+    assert.equal(parseCalendarDate('01/27/2026'), null);
+    assert.equal(parseCalendarDate('2027-01-05'), null);
+    assert.equal(formatCalendarDate('2027-01-05'), '05/01/2027');
+  });
   it('provides weekly and holiday CSV templates that parse into valid hours', () => {
-    assert.match(businessHoursCsvTemplates.weekly, /^day,open_time,close_time,status\r?\nMonday,08:00,18:00,open/m);
-    assert.match(businessHoursCsvTemplates.holidays, /^date,name,open_time,close_time,status\r?\n2026-12-24,Christmas Eve,08:00,18:00,open/m);
+    assert.match(businessHoursCsvTemplates.weekly, /^day,open_time,close_time,status\r?\nMonday,8:00 AM,6:00 PM,open/m);
+    assert.match(businessHoursCsvTemplates.holidays, /^date,name,open_time,close_time,status\r?\n24\/12\/2026,Christmas Eve,8:00 AM,6:00 PM,open/m);
     const weekly = parseBusinessHoursCsv(businessHoursCsvTemplates.weekly);
     assert.equal(weekly.regular.length, 7);
     assert.deepEqual(weekly.regular.find(row => row.day === 'Thu'), { day: 'Thu', start: '08:00', end: '21:00', overnight: false });
     const holidays = parseBusinessHoursCsv(businessHoursCsvTemplates.holidays);
     assert.equal(holidays.special.length, 3);
     assert.equal(holidays.special[1].closed, true);
+    assert.equal(holidays.special[1].date, '2026-12-25');
+    assert.equal(parseBusinessHoursCsv('date,name,open_time,close_time,status\n2027-01-05,Holiday,,,closed').special[0].date, '2027-01-05');
   });
   it('explains missing and unsupported CSV columns with a fix', () => {
     assert.throws(() => parseBusinessHoursCsv('day,open_time,status\nMonday,08:00,open'), /missing: close_time/);
@@ -1143,7 +1583,7 @@ describe('specific date and recurring schedules', () => {
 });
 describe('local scheduled action display', () => {
   it('formats dates from local date fields in the required format', () => {
-    assert.equal(formatLocalDateTime(new Date(2026, 9, 23, 12, 0)), 'FRI 23 OCT 2026 @ 12:00');
+    assert.equal(formatLocalDateTime(new Date(2026, 9, 23, 12, 0)), 'FRI 23/10/2026 @ 12:00 PM');
   });
   it('selects the nearest enabled recurring start in local time', () => {
     const now = new Date(2026, 9, 23, 11, 30);
@@ -1565,7 +2005,7 @@ describe('Spotify Pause verification', () => {
     assert.deepEqual(events, [['pause', 'local'], 'accepted', 'read']);
   });
 
-  it('waits for a delayed remote pause and ignores a paused state from PC 1', async () => {
+  it('waits for a delayed remote pause and ignores a paused state from Client', async () => {
     const paused = playback('remote', false);
     const { result, events } = verify('remote', [playback('remote', true), playback('local', false), playback('remote', true), paused]);
     assert.equal(await result, paused);
@@ -1859,4 +2299,202 @@ describe('Spotify authorization and API errors', () => {
     assert.throws(() => validateOAuthCallback('http://127.0.0.2:43821/callback?code=abc&state=xyz', 'http://127.0.0.1:43821/callback', 'xyz'), /expected local redirect/);
   });
   it('explains Spotify rate limits using Retry-After', () => assert.match(spotifyHttpError(429, '17'), /17 seconds/));
+});
+
+it('projects assigned announcements and advertisements in Scheduler time alongside Spotify', () => {
+  const now = new Date(2026, 10, 26, 8);
+  const store = {
+    settings: { schedulerEnabled: true },
+    schedules: [
+      { id: 'music', name: 'Morning music', days: ['Thu'], start: '07:00', end: '10:00', enabled: true },
+      { id: 'quiet', name: 'Quiet Hours', days: ['Thu'], start: '07:30', end: '08:30', enabled: true, quiet: true },
+    ],
+    exceptions: [{ date: '2026-11-27', type: 'skip' }],
+    playlists: [],
+    announcements: [{ id: 'announcement', enabled: true }],
+    advertisements: [{ id: 'ad', enabled: true }],
+    announcementSchedules: [
+      { id: 'unassigned', name: 'Other Client', days: ['Thu'], start: '08:35', end: '09:00', firstAnnouncementId: 'announcement', enabled: true },
+      { id: 'holiday', name: 'Holiday announcement', date: '2026-11-27', time: '08:45', announcementId: 'announcement', enabled: true },
+      { id: 'assigned', name: 'Opening announcement', date: '2026-11-26', repeat: 'yearly', time: '09:15', announcementId: 'announcement', enabled: true },
+    ],
+    advertisementSchedules: [
+      { id: 'repeat', name: 'Offers', days: ['Thu'], type: 'repeat', start: '08:00', end: '10:00', repeatIntervalMinutes: 15, advertisementIds: ['ad'], enabled: true },
+      { id: 'random', name: 'Random offers', days: ['Thu'], type: 'random', start: '08:00', end: '11:00', advertisementIds: ['ad'], enabled: true },
+    ],
+  };
+  const assignment = { announcements: ['assigned', 'holiday'], advertisements: ['repeat', 'random'] };
+  const randomTimes = new Map([['random', new Date(2026, 10, 26, 8, 45).getTime()]]);
+  assert.deepEqual(clientUpcomingActions(store, assignment, randomTimes, now).map(action => [action.title, action.description, action.recurrence]), [
+    ['THU 26/11/2026 @ 8:30 AM', 'Quiet Hours  |  Quiet Hours end', 'Thu'],
+  ]);
+  const changed = clientUpcomingActions(store, { announcements: ['holiday'], advertisements: ['random'] }, randomTimes, new Date(2026, 10, 26, 8, 40));
+  assert.deepEqual(changed.map(action => action.description), ['Random offers  |  Play advertisement']);
+  const afterAd = new Date(2026, 10, 26, 8, 46);
+  assert.deepEqual(clientUpcomingActions(store, { announcements: ['assigned'], advertisements: ['random'] }, randomTimes, afterAd)
+    .map(action => action.description), ['Opening announcement  |  Play announcement']);
+  assert.deepEqual(clientUpcomingActions(store, { announcements: [], advertisements: ['random'] }, randomTimes, afterAd)
+    .map(action => action.description), ['Morning music  |  Pause Spotify']);
+  assert.deepEqual(clientUpcomingActions({ ...store, schedules: [] }, { announcements: [], advertisements: [] }, randomTimes, now), []);
+});
+
+it('requires confirmation before changing playlists and keeps the saved Default Playlist', async () => {
+  assert.equal((remotePage.match(/id="change-playlist"/g) || []).length, 1);
+  assert.match(remotePage, /<section class="info-card">(?:(?!<\/section>).)*id="default-playlist"(?:(?!<\/section>).)*id="change-playlist"[^>]*title="Change Playlist"[^>]*aria-label="Change Playlist"/s);
+  const nodes = new Map();
+  const element = id => {
+    if (!nodes.has(id)) nodes.set(id, {
+      dataset: {}, value: '', options: [], setAttribute() {},
+      addEventListener(event, callback) { this[event] = callback; },
+      replaceChildren(...options) { this.options = options; this.value = options[0].value; },
+      add(option) { this.options.push(option); },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+    });
+    return nodes.get(id);
+  };
+  const id = 'A'.repeat(22);
+  const status = { spotify: 'connected', available: true, playing: true, deviceActive: true, device: 'Connect',
+    playlists: [{ id, name: 'Lunch music' }], defaultPlaylist: 'Saved default' };
+  let refresh;
+  let error;
+  const commands = [];
+  runInNewContext(remoteScript, {
+    location: { pathname: '/controller' }, document: { getElementById: element }, AbortSignal,
+    Option: class { constructor(text, value) { this.text = text; this.value = value; } },
+    setInterval: callback => { refresh = callback; },
+    fetch: async (url, options) => {
+      if (options.method === 'POST') {
+        commands.push(url);
+        if (error) return { ok: false, status: 502, json: async () => ({ error }) };
+        return { ok: true, json: async () => ({ status: { ...status, currentPlaylist: 'Lunch music', track: 'New track' } }) };
+      }
+      return { ok: true, json: async () => ({ status }) };
+    },
+  });
+  const drawn = () => new Promise(resolve => setImmediate(resolve));
+  await drawn();
+  const choose = () => {
+    element('change-playlist').click();
+    assert.equal(element('playlist-choice').options[1].text, 'Lunch music');
+    element('playlist-choice').value = id;
+    element('playlist-choice').change();
+  };
+  const submit = () => element('playlist-form').submit({ preventDefault() {} });
+  choose();
+  assert.match(element('playlist-confirmation').textContent, /Lunch music/);
+  assert.deepEqual(commands, []);
+  element('playlist-cancel').click();
+  submit();
+  assert.deepEqual(commands, []);
+  choose();
+  status.deviceActive = false;
+  refresh();
+  await drawn();
+  assert.match(element('playlist-unavailable').textContent, /Activate a controllable Spotify/);
+  submit();
+  assert.deepEqual(commands, []);
+  status.deviceActive = true;
+  status.blocked = 'Advertisement playing';
+  refresh();
+  await drawn();
+  submit();
+  assert.deepEqual(commands, []);
+  status.blocked = null;
+  refresh();
+  await drawn();
+  submit();
+  await drawn();
+  assert.deepEqual(commands, ['/api/playback.playlist?id=' + id]);
+  assert.equal(element('default-playlist').textContent, 'Saved default');
+  assert.equal(element('current-playlist').textContent, 'Current playlist: Lunch music');
+  assert.equal(element('track').textContent, 'New track');
+  assert.match(element('playlist-feedback').textContent, /Now playing.*Lunch music/);
+  choose();
+  error = 'Spotify could not confirm playback.';
+  submit();
+  await drawn();
+  assert.equal(element('playlist-feedback').textContent, error);
+  assert.equal(element('track').textContent, 'New track');
+});
+
+it('starts a Client-selected playlist on the active device and confirms the requested Spotify context', async () => {
+  const playlistUri = 'spotify:playlist:' + 'A'.repeat(22);
+  let state = { is_playing: true, context: { uri: 'spotify:playlist:' + 'B'.repeat(22) }, device: { id: 'active' } };
+  const plays = [];
+  const options = {
+    playlistUri, activeDeviceOnly: true, getPlayback: async () => state,
+    getDevices: async () => [{ id: 'inactive', is_active: false }, { id: 'active', is_active: true }],
+    transfer: async () => assert.fail('Client playlist playback must not transfer to another device'),
+    play: async (device, uri) => { plays.push([device, uri]); state = { ...state, context: { uri } }; },
+  };
+  await assert.rejects(startSpotifyPlayback({ ...options, getDevices: async () => [{ id: 'inactive' }] }), NoActiveSpotifyDeviceError);
+  assert.deepEqual(plays, []);
+  assert.deepEqual(await startSpotifyPlayback(options), { deviceId: 'active', transferred: false });
+  assert.deepEqual(plays, [['active', playlistUri]]);
+});
+
+it('checks the Spotify write guard again after refreshing authorization', async () => {
+  let requests = 0;
+  let audioStarted = false;
+  await assert.rejects(requestSpotifyApi({
+    method: 'PUT', endpoint: '/me/player/play',
+    getAccessToken: async () => 'old',
+    refreshAccessToken: async () => { audioStarted = true; return 'fresh'; },
+    beforeSend: () => { if (audioStarted) throw new Error('Scheduled audio is active'); },
+    fetcher: async () => { requests++; return new Response('expired', { status: 401 }); },
+  }), /Scheduled audio is active/);
+  assert.equal(requests, 1);
+});
+
+it('shows local Spotify state in the desktop dashboard even when Scheduler status disagrees', async () => {
+  const nodes = new Map();
+  const element = id => {
+    if (!nodes.has(id)) nodes.set(id, { dataset: {}, setAttribute() {}, addEventListener(event, callback) { this[event] = callback; } });
+    return nodes.get(id);
+  };
+  const timers = [];
+  const settingsActions = [];
+  let opened = 0;
+  let local = { computerName: 'MSI', running: true, playback: 'Playing' };
+  const scheduler = { spotify: 'connected', spotifyRunning: false, playing: false, device: 'Scheduler device', deviceActive: true };
+  const context = createContext(constants.DONT_CONTEXTIFY);
+  Object.defineProperty(context, 'localSpotify', {
+    value: { status: async () => local, open: async () => { opened++; } },
+  });
+  Object.assign(context, {
+    location: { pathname: '/controller' }, document: { getElementById: element }, AbortSignal,
+    open: (...args) => settingsActions.push(args),
+    fetch: async (url, options) => {
+      assert.equal(url, '/api/playback.getStatus');
+      assert.equal(options.method, 'GET');
+      return { ok: true, json: async () => ({ status: scheduler }) };
+    },
+    setInterval(callback) { timers.push(callback); },
+  });
+  runInContext(remoteScript, context);
+  const drawn = () => new Promise(resolve => setImmediate(resolve));
+  await drawn();
+  assert.equal(element('connection').textContent, 'Online');
+  assert.equal(element('connection-settings').hidden, false);
+  assert.notEqual(element('header-spotify-mark').hidden, true);
+  element('connection-settings').click();
+  assert.deepEqual(settingsActions, [['/controller/connection-settings', '_blank']]);
+  assert.equal(element('device').textContent, 'MSI');
+  assert.equal(element('device-status').textContent, 'Spotify is Open');
+  assert.equal(element('local-spotify-playback').textContent, 'Local playback: Playing');
+  local = { ...local, playback: 'Paused' };
+  for (const callback of timers) callback();
+  await drawn();
+  assert.equal(element('local-spotify-playback').textContent, 'Local playback: Paused');
+
+  local = { ...local, running: false, playback: 'Stopped' };
+  scheduler.spotifyRunning = true;
+  for (const callback of timers) callback();
+  await drawn();
+  assert.equal(element('device-status').textContent, 'Spotify is Closed');
+  assert.equal(element('local-spotify-playback').textContent, 'Local playback: Stopped');
+  assert.equal(element('open-local-spotify').hidden, false);
+  await element('open-local-spotify').click();
+  assert.equal(opened, 1);
 });

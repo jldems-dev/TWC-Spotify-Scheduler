@@ -1,0 +1,62 @@
+:is(.remote-playlist-dialog, #connection-dialog) {
+  width: min(590px, 100%);
+  max-width: min(440px, calc(100vw - 32px));
+  max-height: calc(100dvh - 40px);
+  overflow: auto;
+  padding: 23px;
+  background: #fff;
+  border: 0;
+  border-radius: 16px;
+  box-shadow: 0 20px 70px #07152b45;
+  font: 400 16px Poppins, "Segoe UI", Arial, sans-serif;
+  font-synthesis: none;
+}
+
+:is(.remote-playlist-dialog, #connection-dialog)::backdrop { background: #1d2b4466; }
+:is(.remote-playlist-dialog, #connection-dialog) form { display: grid; gap: 10px; }
+:is(.remote-playlist-dialog, #connection-dialog) h2 { margin: 0; font-size: 1.5em; overflow-wrap: anywhere; }
+
+:is(.remote-playlist-dialog, #connection-dialog) :is(select, input) {
+  width: 100%;
+  min-width: 0;
+  height: 42px;
+  padding: 0 12px;
+  color: #1d2b44;
+  background: #fff;
+  border: 1px solid #dce3ed;
+  border-radius: 8px;
+  outline: none;
+}
+
+:is(.remote-playlist-dialog, #connection-dialog) :is(select, input):focus {
+  border-color: #438bfa;
+  box-shadow: 0 0 0 3px #438bfa20;
+}
+
+:is(.remote-playlist-dialog, #connection-dialog) button:is(.primary, .subtle):not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  min-height: 38px;
+  padding: 8px 16px;
+  white-space: normal;
+  border: 1px solid #dbe3ef;
+  border-radius: 9px;
+  color: #40516d;
+  background: #fff;
+  font-weight: 500;
+}
+
+:is(.remote-playlist-dialog, #connection-dialog) button.primary:not([hidden]) {
+  min-height: 42px;
+  color: #fff;
+  background: #287eff;
+  border-color: #287eff;
+}
+
+:is(.remote-playlist-dialog, #connection-dialog) button.primary:not([hidden]):hover { background: #126ce9; }
+
+@media (max-width: 420px) {
+  :is(.remote-playlist-dialog, #connection-dialog) { padding: 18px; }
+}

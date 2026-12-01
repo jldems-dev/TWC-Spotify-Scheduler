@@ -7,12 +7,14 @@
   "license": "UNLICENSED",
   "scripts": {
     "dev": "npm run build:electron && concurrently -k \"vite --configLoader runner\" \"wait-on http://localhost:5173 && electron .\"",
+    "dev:client": "node remote-client/dev.cjs",
     "build:electron": "tsc -p electron/tsconfig.json",
     "build": "tsc -b && vite --configLoader runner build && tsc -p electron/tsconfig.json",
     "preview": "vite preview",
     "test": "tsc -p electron/tsconfig.json && node --test src/schedule.test.mjs remote-client.test.cjs",
     "package:remote:win": "electron-builder --config remote-client/builder.cjs --win nsis --x64 --publish never",
     "package:win": "npm run build && electron-builder --win nsis", 
+    "release:win": "npm run package:win -- --publish never",
     "release": "node release.js"
   },
   "dependencies": {
@@ -48,6 +50,9 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
+      "src/schedule.mjs",
+      "remote-client/date-format.mjs",
+      "remote-client/audio-service.cjs",
       "package.json"
     ],
     "win": {

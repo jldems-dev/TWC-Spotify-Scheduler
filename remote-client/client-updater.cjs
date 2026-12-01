@@ -5,26 +5,33 @@ const releaseBase = tag => `https://github.com/${repository}/releases/download/$
 const versionOrder = (a, b) => a.localeCompare(b, "en", { numeric: true });
 
 async function latestClientUpdate(request) {
-  const response = await request(`https://api.github.com/repos/${repository}/releases?per_page=100`, {
+  const options = {
     headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
     redirect: "error",
     signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error("GitHub release lookup failed.");
-  const releases = await response.json();
-  if (!Array.isArray(releases)) throw new Error("Invalid GitHub release response.");
+  };
+  const endpoint = `https://api.github.com/repos/${repository}/releases?per_page=100`;
   let latest;
-  for (const release of releases) {
-    const match = /^client-v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(release?.tag_name);
-    if (!match || release.draft !== false || release.prerelease !== false || !Array.isArray(release.assets)) continue;
-    const url = releaseBase(match[0]);
-    const assets = [installer, `${channel}.yml`].map(name => release.assets.find(asset =>
-      asset?.name === name && asset.state === "uploaded" && asset.browser_download_url === url + name &&
-      Number.isSafeInteger(asset.size) && asset.size > 0));
-    if (assets.some(asset => !asset)) continue;
-    if (!latest || versionOrder(match[1], latest.version) > 0) latest = { url, version: match[1], size: assets[0].size };
+  for (let page = 1; ; page++) {
+    const response = await request(page === 1 ? endpoint : `${endpoint}&page=${page}`, options);
+    if (!response.ok) throw new Error("GitHub release lookup failed.");
+    const releases = await response.json();
+    if (!Array.isArray(releases)) throw new Error("Invalid GitHub release response.");
+    for (const release of releases) {
+      if (typeof release?.tag_name !== "string" || release.draft !== false ||
+          release.prerelease !== false || !Array.isArray(release.assets)) continue;
+      const match = /^client-v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(release.tag_name);
+      if (!match || (latest && versionOrder(match[1], latest.version) <= 0)) continue;
+      const url = releaseBase(match[0]);
+      const assets = [installer, `${channel}.yml`].map(name => release.assets.find(asset =>
+        asset?.name === name && asset.state === "uploaded" && asset.browser_download_url === url + name &&
+        Number.isSafeInteger(asset.size) && asset.size > 0));
+      if (assets.some(asset => !asset)) continue;
+      latest = { url, version: match[1], size: assets[0].size,
+        notes: typeof release.body === "string" ? release.body.slice(0, 20_000) : "" };
+    }
+    if (!response.headers?.get("link")?.includes('rel="next"')) return latest;
   }
-  return latest;
 }
 
 function isExpectedUpdate(info, release) {
@@ -35,11 +42,12 @@ function isExpectedUpdate(info, release) {
     (info.sha512 === undefined || info.sha512 === file.sha512);
 }
 
-function createClientUpdates(updater, version, notify, request = fetch) {
+function createClientUpdates(updater, version, notify, request = fetch, canInstall = () => true) {
   updater.autoDownload = false;
   updater.autoInstallOnAppQuit = false;
   updater.allowDowngrade = false;
   updater.allowPrerelease = false;
+  updater.disableWebInstaller = true;
   updater.disableDifferentialDownload = true;
 
   let state = { phase: "idle", version, message: "" };
@@ -50,22 +58,36 @@ function createClientUpdates(updater, version, notify, request = fetch) {
   };
   updater.on("download-progress", ({ percent }) => {
     if (state.phase === "downloading" && Number.isFinite(percent))
-      show("downloading", "Downloading update?", { progress: Math.max(0, Math.min(100, Math.round(percent))) });
+      show("downloading", "Downloading update.", { progress: Math.max(0, Math.min(100, Math.round(percent))) });
   });
   updater.on("error", () => {
     if (state.phase === "installing") show("ready", "Installation could not start. Try again.");
   });
 
+  function installWhenReady() {
+    if (!["ready", "waiting"].includes(state.phase)) return;
+    if (!canInstall()) {
+      if (state.phase === "ready") show("waiting", "Installation queued until audio playback and settings saves finish.");
+      return;
+    }
+    show("installing", "Installing update and restarting.");
+    try {
+      updater.quitAndInstall(true, true);
+    } catch {
+      show("ready", "Installation could not start. Try again.");
+    }
+  }
+
   return {
     status: () => state,
     async check() {
-      if (!["idle", "current", "error"].includes(state.phase)) return;
+      if (!["idle", "current", "available", "error"].includes(state.phase)) return;
       downloadAllowed = false;
-      show("checking", "Checking for updates?");
+      show("checking", "Checking for updates.", { availableVersion: undefined, notes: "", progress: undefined });
       try {
         const release = await latestClientUpdate(request);
         if (!release || versionOrder(release.version, version) <= 0) {
-          show("current", "No Client update is available.");
+          show("current", "Client is up to date.", { availableVersion: release?.version, notes: release?.notes });
           return;
         }
         updater.setFeedURL({ provider: "generic", url: release.url, channel });
@@ -75,40 +97,30 @@ function createClientUpdates(updater, version, notify, request = fetch) {
           return;
         }
         downloadAllowed = true;
-        show("available", "Update available", { availableVersion: release.version });
+        show("available", "Update available.", { availableVersion: release.version, notes: release.notes });
       } catch {
         show("error", "Could not check for updates. Check your Internet connection and try again.");
       }
     },
     async download() {
       if (state.phase !== "available" || !downloadAllowed) return;
-      show("downloading", "Downloading update?", { progress: 0 });
+      show("downloading", "Downloading update.", { progress: 0 });
       try {
         const files = await updater.downloadUpdate();
         if (!files?.length) throw new Error("No verified Client installer was downloaded.");
-        show("ready", "Update downloaded. Install and restart when ready.");
+        show("ready", "Download completed. Confirm to install and restart.", { progress: 100 });
       } catch {
-        show("available", "Download failed or could not be verified. Try again.");
+        show("available", "Download failed or could not be verified. Try again.", { progress: undefined });
       }
     },
-    postpone() {
-      if (state.phase === "available" || state.phase === "ready")
-        show(state.phase === "ready" ? "ready-later" : "available-later", "Update postponed.");
-    },
-    resume() {
-      if (state.phase === "available-later") show("available", "Update available");
-      if (state.phase === "ready-later") show("ready", "Update downloaded. Install and restart when ready.");
-    },
     install() {
-      if (state.phase !== "ready") return;
-      show("installing", "Installing update and restarting?");
-      setImmediate(() => {
-        try {
-          updater.quitAndInstall(true, true);
-        } catch {
-          show("ready", "Installation could not start. Try again.");
-        }
-      });
+      if (state.phase === "ready") installWhenReady();
+    },
+    retryQueuedInstall() {
+      if (state.phase === "waiting") installWhenReady();
+    },
+    cancelQueuedInstall() {
+      if (state.phase === "waiting") show("ready", "Installation canceled. The downloaded update is ready.");
     },
   };
 }

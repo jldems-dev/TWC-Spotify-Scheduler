@@ -1,5 +1,6 @@
 import { businessDays, normalizeBusinessTime } from './google-hours.mjs';
 import { schedulesConflict } from './schedule.mjs';
+import { formatCalendarDate, parseCalendarDate } from '../remote-client/date-format.mjs';
 
 const weekdayAliases = {
   mon: 'Mon', monday: 'Mon', tue: 'Tue', tues: 'Tue', tuesday: 'Tue', wed: 'Wed', wednesday: 'Wed',
@@ -17,8 +18,8 @@ const headerAliases = {
 const normalizeHeader = value => value.trim().toLowerCase().replace(/[^a-z]/g, '');
 
 export const businessHoursCsvTemplates = {
-  weekly: 'day,open_time,close_time,status\nMonday,08:00,18:00,open\nTuesday,08:00,18:00,open\nWednesday,08:00,18:00,open\nThursday,08:00,21:00,open\nFriday,08:00,18:00,open\nSaturday,08:30,16:30,open\nSunday,09:30,16:00,open\n',
-  holidays: 'date,name,open_time,close_time,status\n2026-12-24,Christmas Eve,08:00,18:00,open\n2026-12-25,Christmas Day,,,closed\n2026-12-26,Boxing Day,08:30,16:30,open\n',
+  weekly: 'day,open_time,close_time,status\nMonday,8:00 AM,6:00 PM,open\nTuesday,8:00 AM,6:00 PM,open\nWednesday,8:00 AM,6:00 PM,open\nThursday,8:00 AM,9:00 PM,open\nFriday,8:00 AM,6:00 PM,open\nSaturday,8:30 AM,4:30 PM,open\nSunday,9:30 AM,4:00 PM,open\n',
+  holidays: 'date,name,open_time,close_time,status\n24/12/2026,Christmas Eve,8:00 AM,6:00 PM,open\n25/12/2026,Christmas Day,,,closed\n26/12/2026,Boxing Day,8:30 AM,4:30 PM,open\n',
 };
 
 export function downloadBusinessHoursCsvTemplate(kind) {
@@ -59,10 +60,9 @@ function isClosed(value, rowNumber) {
 }
 
 function validateDate(value, rowNumber) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error(`CSV row ${rowNumber}: date must use YYYY-MM-DD.`);
-  const date = new Date(`${value}T12:00:00Z`);
-  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) throw new Error(`CSV row ${rowNumber}: invalid calendar date ${value}.`);
-  return value;
+  const date = parseCalendarDate(formatCalendarDate(value) || value);
+  if (!date) throw new Error(`CSV row ${rowNumber}: invalid calendar date ${value}. Use DD/MM/YYYY.`);
+  return date;
 }
 
 export function parseBusinessHoursCsv(text) {

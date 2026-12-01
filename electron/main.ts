@@ -13,6 +13,8 @@ import {
   type MenuItemConstructorOptions,
 } from "electron";
 import { autoUpdater, type ProgressInfo, type UpdateInfo } from "electron-updater";
+import { formatCalendarDate } from "../remote-client/date-format.mjs";
+import { authorizeSpotify } from "./spotify-oauth";
 import path from "node:path";
 import fs from "node:fs/promises";
 import http from "node:http";
@@ -23,13 +25,16 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { activeQuietSchedules, boundariesAt, scheduleExceptionFor, ScheduleCoordinator, type Boundary } from "./scheduler";
-import { AnnouncementService, type AnnouncementOccurrence, type AnnouncementServiceStatus } from "./announcement-service";
+import { announcementEventsAt, AnnouncementService, type AnnouncementServiceStatus } from "./announcement-service";
 import { BackupService, type BackupStatus } from "./backup-service";
-import { normalizeAdvertisementSchedule } from "./advertisement-schedule";
+import { advertisementInWindow, fixedAdvertisementDue, normalizeAdvertisementSchedule } from "./advertisement-schedule";
 import { RendererAudioActivity } from "./active-audio";
 import { LanRemote } from "./lan-remote";
 import { LanPairings } from "./lan-pairing";
-import { remotePlaybackBlock, remoteScheduleSummary } from "./lan-remote-dashboard";
+import { ClientSpotifyCoordination } from "./client-spotify-coordination";
+import { clientBlocked, ClientSync, synchronizedPlaylists, type Assignment } from "./client-sync";
+import { audioId, audioLimit, ClientAudioQueue, type AudioPreparation, type AudioKind } from "./client-audio";
+import { clientUpcomingActions, remotePlaybackBlock, remoteScheduleSummary } from "./lan-remote-dashboard";
 import { captureQuietPlayback, quietRestorePlan } from "./quiet-state";
 import {
   playbackCommand,
@@ -47,12 +52,10 @@ import { findRemoteInstaller, type RemoteInstaller } from "./remote-release";
 import { isApprovedExternalUrl, isTrustedIpcRequest, redactSecrets } from "./security-utils";
 import { googleApiError } from "./google-api-utils";
 import { createGoogleCodeChallenge, exchangeGoogleAuthorizationCode, validateGoogleOAuthCallback } from "./google-oauth";
-import { defaultPlaylistSettings, missingPlaybackScopes, sanitizeSpotifyDevices, scheduledPlaylistUri, spotifyPlaylistUri, startScheduledPlayback, startSpotifyPlayback } from "./scheduled-playback";
+import { defaultPlaylistSettings, missingPlaybackScopes, NoActiveSpotifyDeviceError, sanitizeSpotifyDevices, scheduledPlaylistUri, spotifyPlaylistUri, startScheduledPlayback, startSpotifyPlayback } from "./scheduled-playback";
 import {
   readSpotifyResponse,
   requestSpotifyApi,
-  spotifyHttpError,
-  validateOAuthCallback,
 } from "./spotify-utils";
 
 type Store = {
@@ -354,6 +357,7 @@ async function writeStore(data: Store) {
       if (error?.code !== "ENOENT") throw error;
     }
     await fs.rename(temp, target);
+    clientSync.changed(data);
   } catch (error) {
     try {
       await fs.unlink(temp);
@@ -453,16 +457,20 @@ async function googleAccess(): Promise<string> {
   await fs.writeFile(googleTokenFile(), safeStorage.encryptString(JSON.stringify(updated)), { mode: 0o600 });
   return updated.access_token;
 }
+let spotifyCredentialRevision = 0;
 async function validAccessToken(forceRefresh = false): Promise<string> {
   if (spotifyRefreshInFlight) return spotifyRefreshInFlight;
   const refresh = async (): Promise<string> => {
+  const revision = spotifyCredentialRevision;
   const token = await readToken();
   if (!token?.access_token)
     throw new Error("Connect Spotify in Settings first.");
   if (!forceRefresh && Date.now() < token.expires_at - 60000)
     return token.access_token;
-  if (!token.refresh_token)
+  if (!token.refresh_token) {
+    publishSpotifyHealth(classifySpotifyHealth({ authenticated: true, error: "Spotify authorization expired." }));
     throw new Error("Spotify authorization expired. Reconnect in Settings.");
+  }
   const { settings } = await readStore();
   let response: Response;
   try {
@@ -488,7 +496,10 @@ async function validAccessToken(forceRefresh = false): Promise<string> {
     fresh = await readSpotifyResponse(response);
   } catch (error) {
     if (response.status === 400 && /invalid_grant/i.test(String(error))) {
-      await deleteToken();
+      if (revision === spotifyCredentialRevision) {
+        await deleteToken();
+        publishSpotifyHealth(classifySpotifyHealth({ authenticated: true, error: "Spotify authorization expired." }));
+      }
       throw new Error(
         "Spotify authorization expired or was revoked. Reconnect Spotify.",
       );
@@ -498,7 +509,11 @@ async function validAccessToken(forceRefresh = false): Promise<string> {
   if (
     !fresh ||
     typeof fresh.access_token !== "string" ||
-    !Number.isFinite(fresh.expires_in)
+    !fresh.access_token ||
+    fresh.access_token.length > 8192 ||
+    !Number.isFinite(fresh.expires_in) ||
+    fresh.expires_in <= 0 ||
+    (fresh.refresh_token !== undefined && (typeof fresh.refresh_token !== "string" || !fresh.refresh_token || fresh.refresh_token.length > 8192))
   )
     throw new Error(
       "Spotify returned an invalid token refresh response. Reconnect Spotify.",
@@ -510,6 +525,7 @@ async function validAccessToken(forceRefresh = false): Promise<string> {
     refresh_token: fresh.refresh_token || token.refresh_token,
     expires_at: Date.now() + fresh.expires_in * 1000,
   };
+  if (revision !== spotifyCredentialRevision) throw new Error("Spotify credentials changed while refreshing. Try again.");
   await writeToken(updated);
   await addLog("info", "Spotify access token refreshed successfully.");
   return updated.access_token;
@@ -522,31 +538,17 @@ async function validAccessToken(forceRefresh = false): Promise<string> {
   return spotifyRefreshInFlight;
 }
 let spotifyRefreshInFlight: Promise<string> | null = null;
+function spotifyProfile(me: unknown) {
+  if (!isRecord(me)) throw new Error("Spotify did not return an account profile.");
+  const name = [me.display_name, me.id].find(value => typeof value === "string" && value.trim());
+  return { connected: true as const, name: typeof name === "string" ? name.trim().slice(0, 200) : undefined, message: "Connected" };
+}
 async function spotifyStatus() {
   try {
-    const access = await validAccessToken();
-    const response = await fetch("https://api.spotify.com/v1/me", {
-      headers: { Authorization: `Bearer ${access}` },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!response.ok) {
-      if (response.status === 401) await deleteToken();
-      return {
-        connected: false,
-        message: redactSecrets(spotifyHttpError(
-          response.status,
-          response.headers.get("Retry-After"),
-        )),
-      };
-    }
-    const me = (await response.json()) as any;
-    return {
-      connected: true,
-      name: typeof me.display_name === "string" ? me.display_name.slice(0, 200) : typeof me.id === "string" ? me.id.slice(0, 200) : "Spotify account",
-      message: "Connected",
-    };
+    return spotifyProfile(await spotifyRequest("GET", "/me", undefined, AbortSignal.timeout(15_000)));
   } catch (e) {
-    return { connected: false, message: redactSecrets(e).replace(/^Error: /, "") };
+    const message = redactSecrets(e).replace(/^Error: /, "");
+    return { connected: false as const, message, expired: /authorization.*(?:expired|revoked)|\(401\)/i.test(message) };
   }
 }
 let win: BrowserWindow;
@@ -555,10 +557,225 @@ let scheduleCoordinator: ScheduleCoordinator | undefined;
 let announcementService: AnnouncementService | undefined;
 const rendererAudio = new RendererAudioActivity();
 const randomAdvertisementTimes = new Map<string, number>();
+const nextAdvertisementIds = new Map<string, string>();
 let audioResumePending = false;
+let quietResumePending = false;
 let cachedRemoteSchedule: { key: string; summary: ReturnType<typeof remoteScheduleSummary> } | undefined;
+let remoteSpotifyProcess: { expires: number; status: Promise<boolean | null> } | undefined;
+const clientAudio = new ClientAudioQueue();
+async function pauseScheduledSpotify(): Promise<{ device: string; context?: string; track?: string } | undefined> {
+  // Let a playlist write already sent to Spotify settle before taking the pause snapshot.
+  await clientPlaylistWrite?.catch(() => {});
+  if (!(await spotifyStatus()).connected) return;
+  const state = await currentPlayback();
+  if (!state?.is_playing || !state.device?.id) return;
+  const device: string = state.device.id;
+  if (await pauseIfPlaying(3, device)) return { device, context: state.context?.uri, track: state.item?.uri };
+}
+async function scheduledAudioQueued(now: number, idleSince: number) {
+  const minuteMs = 60_000;
+  // Adjacent schedule minutes form a sequence. An unclaimed occurrence expires with its minute.
+  const firstMinute = Math.floor(now / minuteMs) * minuteMs;
+  const lastMinute = Math.floor(idleSince / minuteMs) * minuteMs + minuteMs;
+  if (firstMinute > lastMinute) return false;
+  const store = await readStore();
+  const announcements = new Set(store.announcements.filter(item => item.enabled).map(item => item.id));
+  const advertisements = new Set(store.advertisements.filter(item => item.enabled).map(item => item.id));
+  for (let at = firstMinute; at <= lastMinute; at += minuteMs) {
+    const date = new Date(at);
+    if (announcementService && announcementEventsAt(store.announcementSchedules, date)
+        .some(event => announcements.has(event.audioId) && !announcementService?.hasRun(event.key))) return true;
+    if (store.settings.schedulerEnabled !== true || clientBlocked(store, at, at + minuteMs).length) continue;
+    if (store.advertisementSchedules.some(schedule => {
+      if (!advertisementInWindow(schedule, date) || !schedule.advertisementIds.some((id: string) => advertisements.has(id)) ||
+          claimedAdvertisements.has(schedule.id + ":" + at)) return false;
+      if (schedule.type !== "random") return fixedAdvertisementDue(schedule, date);
+      const planned = randomAdvertisementTimes.get(schedule.id);
+      return planned !== undefined && planned > Math.max(now, at) - minuteMs && planned < at + minuteMs;
+    })) return true;
+  }
+  return false;
+}
+
+const clientSpotify = new ClientSpotifyCoordination({
+  queued: scheduledAudioQueued,
+  pause: pauseScheduledSpotify,
+  resume: async snapshot => {
+    const state = await currentPlayback();
+    if (!state || state.is_playing || state.device?.id !== snapshot.device || state.context?.uri !== snapshot.context || (snapshot.track && state.item?.uri !== snapshot.track)) return;
+    const command = playbackCommand("play", snapshot.device);
+    await spotifyRequest(command.method, command.endpoint);
+  },
+  blocked: async () => {
+    if (shutdownLogging || rendererAudio.status(announcementService?.status()).blocked) return true;
+    const store = await readStore();
+    return store.settings.schedulerEnabled === true && activeQuietSchedules(store.schedules as any, new Date()).length > 0;
+  },
+  status: publishAudioActivity,
+});
+const clientSync = new ClientSync({
+  schedulerDispatch: true,
+  assignmentFile: () => path.join(app.getPath("userData"), "client-assignments.json"),
+  readStore,
+  statAudio: async (kind, id) => {
+    const item = await findClientAudio(kind, id);
+    const file = await clientAudioPath(kind, item.file);
+    const stat = await fs.stat(file);
+    return [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join(":");
+  },
+  readAudio: readClientAudio,
+  report: async (device, report) => {
+    await addLog("info", `Client ${device.slice(0, 6)} ${report.kind} occurrence ${report.id.slice(0, 12)} ${report.phase} at ${new Date(report.at).toISOString()}.`);
+  },
+});
+type ScheduledPlayer = {
+  prepare: (source: string, volume: number) => Promise<void>;
+  start: (volume: number, started: (at: number) => void) => Promise<void>;
+  stop: () => void;
+};
+const { createElectronPlayer }: { createElectronPlayer: (window: typeof BrowserWindow) => ScheduledPlayer } =
+  require("../remote-client/audio-service.cjs");
+type PreparedClients = { revision: string; targets: string[]; asset: AudioPreparation["asset"] };
+const preparations = new Map<string, ReturnType<typeof prepareLocal>>();
+const preparationKey = (kind: AudioKind, scheduleId: string, id: string, at: number) =>
+  [kind, scheduleId, id, Math.floor(at / 60_000)].join(":");
+
+function prepareLocal(kind: AudioKind, id: string, volume: number, at: number) {
+  const player = createElectronPlayer(BrowserWindow);
+  const ready = readAudioFile(kind, id).then(source => player.prepare(source, volume)).then(Date.now);
+  void ready.catch(() => player.stop());
+  return { session: crypto.randomUUID(), at, player, ready, clients: undefined as PreparedClients | undefined };
+}
+
+let primingAudio = false;
+async function primeScheduledAudio() {
+  if (primingAudio || shutdownLogging || !announcementService) return;
+  primingAudio = true;
+  try {
+    const now = Date.now();
+    const current = Math.floor(now / 60_000) * 60_000;
+    const at = current + 60_000;
+    const date = new Date(at);
+    const store = await readStore();
+    const planned: { kind: AudioKind; schedule: string; id: string; volume: number }[] = [];
+    const announcement = announcementEventsAt(store.announcementSchedules, date)[0];
+    const item = announcement && store.announcements.find(audio => audio.enabled && audio.id === announcement.audioId);
+    if (item) planned.push({ kind: "announcements", schedule: announcement.schedule.id, id: item.id, volume: item.volume ?? 100 });
+    const allowed = store.settings.schedulerEnabled === true && !clientBlocked(store, at, at + 60_000).length;
+    if (allowed) for (const schedule of store.advertisementSchedules) {
+      if (!advertisementInWindow(schedule, date)) continue;
+      const randomAt = randomAdvertisementTimes.get(schedule.id);
+      if (!(schedule.type === "random" ? randomAt !== undefined && randomAt >= at && randomAt < at + 60_000 : fixedAdvertisementDue(schedule, date))) continue;
+      const items = schedule.advertisementIds.map((id: string) => store.advertisements.find(audio => audio.id === id && audio.enabled)).filter(Boolean);
+      const audio = items.find((item: Store["advertisements"][number]) => item.id === nextAdvertisementIds.get(schedule.id)) ?? items[0];
+      if (audio) planned.push({ kind: "advertisements", schedule: schedule.id, id: audio.id, volume: audio.volume ?? 100 });
+    }
+    const wanted = new Set(planned.slice(0, 4).map(item => preparationKey(item.kind, item.schedule, item.id, at)));
+    for (const [key, entry] of preparations) {
+      if (entry.at === current || wanted.has(key)) continue;
+      preparations.delete(key);
+      entry.player.stop();
+    }
+    const revision = clientSync.notice();
+    const [announcements, advertisements] = allowed
+      ? await Promise.all([clientSync.targets("announcements"), clientSync.targets("advertisements")])
+      : [new Map<string, string[]>(), new Map<string, string[]>()];
+    const hints = new Map<string, AudioPreparation[]>();
+    for (const entry of planned.slice(0, 4)) {
+      const { kind, schedule, id, volume } = entry;
+      const key = preparationKey(kind, schedule, id, at);
+      let local = preparations.get(key);
+      if (!local) {
+        local = prepareLocal(kind, id, volume, at);
+        preparations.set(key, local);
+        const preparing = local;
+        void local.ready.catch(() => { if (preparations.get(key) === preparing) preparations.delete(key); });
+      }
+      const targets = (kind === "announcements" ? announcements : advertisements).get(schedule);
+      local.clients = undefined;
+      if (!targets?.length) continue;
+      const asset = await clientSync.asset(kind, id).catch(() => null);
+      if (!asset) continue;
+      local.clients = { revision, targets, asset };
+      for (const target of targets) {
+        const list = hints.get(target) ?? [];
+        list.push({ session: local.session, scheduledAt: at, asset, volume });
+        hints.set(target, list);
+      }
+    }
+    // Keep the current minute's preparations available until its normal schedule trigger claims them.
+    clientAudio.setPreparations(hints, current);
+  } finally {
+    primingAudio = false;
+  }
+}
+
+async function playAssignedAudio(kind: AudioKind, scheduleId: string, id: string, volume: number, at: number,
+  session: string, committed: Promise<number | null>, prepared?: PreparedClients) {
+  if (shutdownLogging || Date.now() - at >= 60_000) return;
+  let assignment = prepared;
+  if (!assignment || assignment.revision !== clientSync.notice()) {
+    const targets = (await clientSync.targets(kind)).get(scheduleId);
+    if (!targets?.length) {
+      if (kind === "advertisements") await addLog("info", `Scheduled advertisement ${scheduleId} has no Client assignments.`);
+      return;
+    }
+    const store = await readStore();
+    if (store.settings.schedulerEnabled !== true || clientBlocked(store, at, at + 60_000).length) return;
+    assignment = { revision: clientSync.notice(), targets, asset: await clientSync.asset(kind, id) };
+  }
+  const jobs = assignment.targets.map(target => ({ target, job: clientAudio.prepare(target, kind, id, volume, session, assignment.asset, at) }));
+  const startAt = await committed;
+  // Assignment or cache metadata may resolve after local playback has started.
+  // Clients can still join this authorized session within its start window.
+  if (startAt !== null) clientAudio.release(session, startAt);
+  else for (const { target } of jobs) clientAudio.settle(target, session, "Failed");
+  const terminal = (phase: string) => ["Completed", "Failed", "Interrupted"].includes(phase);
+  const active = () => { clientAudio.list(); return jobs.some(({ job }) => job && !terminal(job.phase)); };
+  while (active()) await new Promise(resolve => setTimeout(resolve, 250));
+  for (const { target, job } of jobs) {
+    await addLog(job?.phase === "Completed" ? "info" : "warn",
+      `Scheduled ${kind} timing ${JSON.stringify({ session, device: target.slice(0, 10), phase: job?.phase ?? "Missed",
+        scheduledAt: at, startAt, sentAt: job?.sentAt, ...job?.timing, recordedAt: Date.now() })}`);
+  }
+}
+
+function playScheduledAudio(kind: AudioKind, scheduleId: string, id: string, volume: number, at: number) {
+  at = Math.floor(at / 60_000) * 60_000;
+  const key = preparationKey(kind, scheduleId, id, at);
+  const local = preparations.get(key) ?? prepareLocal(kind, id, volume, at);
+  preparations.delete(key);
+  const { session, player } = local;
+  let release!: (startAt: number | null) => void;
+  const committed = new Promise<number | null>(resolve => { release = resolve; });
+  const clients = playAssignedAudio(kind, scheduleId, id, volume, at, session, committed, local.clients).catch(error =>
+    addLog("warn", `Scheduled Client ${kind} session ${session}: ${String(error)}`).catch(() => {}));
+  return clientSpotify.play(kind, session, async () => {
+    const timing: { readyAt?: number; startedAt?: number; completedAt?: number; startAt?: number } = {};
+    try {
+      let readyError: unknown;
+      try { timing.readyAt = await local.ready; } catch (error) { readyError = error; }
+      timing.startAt = Math.max(at, Date.now() + clientAudio.deliveryLead(session));
+      // Publish the timestamp before arming the local player so Clients can use the same deadline.
+      clientAudio.release(session, timing.startAt);
+      release(timing.startAt);
+      if (readyError) throw readyError;
+      const remaining = timing.startAt - Date.now();
+      if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
+      await player.start(volume, stamp => { timing.startedAt = stamp; });
+    } finally {
+      timing.completedAt = Date.now();
+      player.stop();
+      await addLog("info", `Scheduled ${kind} timing ${JSON.stringify({ session, device: "scheduler", scheduledAt: at, ...timing })}`).catch(() => {});
+    }
+  }, () => clients, error => void addLog("error", `Spotify restoration failed after scheduled ${kind}: ${String(error)}`).catch(() => {}))
+    .catch(error => { release(null); player.stop(); throw error; });
+}
+
 const lanRemote = new LanRemote({
   pairings: lanPairings,
+  clientAudio: { queue: clientAudio, read: readClientAudio },
+  clientSync,
   theme: {
     stylesheet: path.join(app.getAppPath(), app.isPackaged ? "dist/dashboard-theme.css" : "src/style.css"),
     assetDirectory: path.join(app.getAppPath(), app.isPackaged ? "dist" : "assets"),
@@ -581,30 +798,44 @@ const lanRemote = new LanRemote({
     return currentPlayback();
   },
   control: (action, value) => controlSpotifyPlayback(action, value),
+  changePlaylist: changeClientPlaylist,
   blocked: async () => {
     const { settings, schedules } = await readStore();
     return remotePlaybackBlock(audioActivity(), settings.schedulerEnabled === true && activeQuietSchedules(schedules as any, new Date()).length > 0);
   },
-  dashboard: async () => {
-    const { settings, schedules, exceptions, playlists, announcements, announcementSchedules, advertisements, advertisementSchedules } = await readStore();
+  dashboard: async pairingToken => {
+    const store = await readStore();
+    const { settings, schedules, exceptions, playlists } = store;
+    const dashboardStore = { ...store, schedules: schedules as any, exceptions: exceptions as any, playlists: playlists as any };
     const now = new Date();
     const key = JSON.stringify([Math.floor(now.getTime() / 60_000), now.getTimezoneOffset(), settings.schedulerEnabled,
-      settings.defaultPlaylist, schedules, exceptions, playlists, announcements, announcementSchedules, advertisements,
-      advertisementSchedules, [...randomAdvertisementTimes]]);
+      settings.defaultPlaylist, settings.timezone, schedules, exceptions, playlists]);
     const previousAction = cachedRemoteSchedule?.summary.nextAction;
-    if (cachedRemoteSchedule?.key !== key || (previousAction && Date.parse(previousAction.at) <= now.getTime())) {
-      cachedRemoteSchedule = { key, summary: remoteScheduleSummary({
-        settings, schedules: schedules as any, exceptions: exceptions as any, playlists: playlists as any,
-        announcements, announcementSchedules, advertisements, advertisementSchedules,
-      }, now, randomAdvertisementTimes) };
+    if (cachedRemoteSchedule?.key !== key || (previousAction?.at && Date.parse(previousAction.at) <= now.getTime())) {
+      cachedRemoteSchedule = { key, summary: remoteScheduleSummary(dashboardStore, now) };
     }
     const schedule = cachedRemoteSchedule.summary;
+    let spotifyRunning: boolean | null | undefined;
+    if (!pairingToken) {
+      if (!remoteSpotifyProcess || remoteSpotifyProcess.expires <= now.getTime()) {
+        remoteSpotifyProcess = { expires: now.getTime() + 10_000, status: spotifyDesktopRunning() };
+      }
+      spotifyRunning = await remoteSpotifyProcess.status;
+    }
     const activity = audioActivity();
     const spotify = observedPlayback && Date.now() - observedPlayback.at < 12_000 && spotifyHealth.state === "disconnected"
       ? "connected" : spotifyHealth.state;
     return {
       ...schedule,
+      ...(pairingToken ? {
+        playlists: synchronizedPlaylists(playlists).flatMap(({ id, name }) =>
+          typeof id === "string" && /^[A-Za-z0-9]{22}$/.test(id) && typeof name === "string" && name.trim()
+            ? [{ id, name: name.slice(0, 200) }] : []),
+        upcomingActions: clientUpcomingActions(dashboardStore,
+          await clientSync.assignment(crypto.createHash("sha256").update(pairingToken).digest("hex")), randomAdvertisementTimes, now),
+      } : {}),
       spotify,
+      spotifyRunning,
       brandName: typeof settings.pharmacyName === "string" && settings.pharmacyName.trim() ? settings.pharmacyName : brandingDefaults.pharmacyName,
       brandLogoRevision: settings.pharmacyLogo
         ? crypto.createHash("sha256").update(String(settings.pharmacyLogo)).digest("hex").slice(0, 16) : undefined,
@@ -619,8 +850,9 @@ let spotifyMonitorTimer: NodeJS.Timeout | null = null;
 let spotifyHealth: SpotifyMonitorSnapshot = { state: "disconnected", message: "Connect Spotify in Settings.", connected: false };
 let spotifyHealthInFlight: Promise<void> | null = null;
 let spotifyCommandInFlight: Promise<unknown> | null = null;
+let clientPlaylistWrite: Promise<unknown> | null = null;
 let monitorPreviouslyPlaying: boolean | null = null;
-let announcementAudioWindow: BrowserWindow | null = null;
+const claimedAdvertisements = new Map<string, number>();
 let backupService: BackupService | undefined;
 let shutdownLogging = false;
 let pendingRestore = false;
@@ -906,6 +1138,7 @@ function createWindow(showWindow = true) {
   );
   const clearRendererAudio = () => {
     randomAdvertisementTimes.clear();
+    nextAdvertisementIds.clear();
     if (rendererAudio.clear() && !shutdownLogging) audioResumePending = true;
     publishAudioActivity();
   };
@@ -932,6 +1165,7 @@ app
   .whenReady()
   .then(async () => {
     if (!hasSingleInstance) return;
+    setInterval(() => void clientSpotify.sweep().catch(() => {}), 5000).unref();
     session.defaultSession.setPermissionRequestHandler(
       (_contents, _permission, callback) => callback(false),
     );
@@ -1014,15 +1248,21 @@ app
     powerMonitor.on("resume", () => void scheduleCoordinator?.tick("wake"));
     announcementService = new AnnouncementService({
       stateFile: path.join(app.getPath("userData"), "announcement-runs.json"),
-      getStore: async () => { const data = await readStore(); return { schedules: data.announcementSchedules, announcements: data.announcements }; },
+      getStore: async () => {
+        const data = await readStore();
+        return { schedules: data.announcementSchedules, announcements: data.announcements };
+      },
       playback: currentPlayback,
-      pause: async () => pauseIfPlaying(),
-      resume: resumeSpotifyForAnnouncement,
-      execute: playScheduledAnnouncement,
+      pause: pauseScheduledSpotify,
+      resume: async snapshot => { if (snapshot) await clientSpotify.restore(snapshot); },
+      execute: (event, audio, options) => playScheduledAudio("announcements", event.schedule.id, event.audioId,
+        audio.volume ?? 100, options.at ?? Date.now()),
       log: addLog,
       onStatus: publishAnnouncementStatus,
     });
     announcementService.start();
+    void primeScheduledAudio().catch(() => {});
+    setInterval(() => void primeScheduledAudio().catch(() => {}), 5000).unref();
     void withStoreMutation(async () => {
       if (shutdownLogging) return;
       const enabled = await fs.readFile(lanRemotePreference(), "utf8").catch(() => "");
@@ -1042,6 +1282,7 @@ app.on("before-quit", (event) => {
   if (shutdownLogging) return;
   event.preventDefault();
   shutdownLogging = true;
+  spotifyAuthorization?.abort();
   startupLog("Application shutting down; scheduler stopped.");
   void Promise.all([scheduleCoordinator?.stop(), announcementService?.stop(), backupService?.stop(), lanRemote.close()])
     .then(() => addLog("info", "Application stopped; scheduler stopped."))
@@ -1152,7 +1393,7 @@ ipcMain.handle("updater:status", (event) => {
 ipcMain.handle("backup:status", (event) => { assertTrustedSender(event); return backupService?.status() || null; });
 ipcMain.handle("backup:update-settings", async (event, patch) => {
   assertTrustedSender(event);
-  if (!isRecord(patch) || Object.keys(patch).some(key => !["enabled", "frequency", "retention"].includes(key))) throw new Error("Invalid backup settings.");
+  if (!isRecord(patch) || Object.keys(patch).some(key => !["enabled", "frequency", "dailyTime", "retention"].includes(key))) throw new Error("Invalid backup settings.");
   if (!backupService) throw new Error("Backup service is unavailable.");
   return backupService.updateSettings(patch);
 });
@@ -1168,6 +1409,22 @@ ipcMain.handle("backup:create", async (event) => {
   if (!backupService) throw new Error("Backup service is unavailable.");
   return backupService.createBackup("manual", { force: true });
 });
+ipcMain.handle("backup:delete", async (event, file: string) => {
+  assertTrustedSender(event);
+  if (!backupService) throw new Error("Backup service is unavailable.");
+  if (typeof file !== "string" || !file) throw new Error("Select a backup to delete.");
+  const choice = await dialog.showMessageBox(win, {
+    type: "warning",
+    title: "Delete Backup",
+    message: "Permanently delete this backup?",
+    detail: path.basename(file),
+    buttons: ["Cancel", "Delete"],
+    defaultId: 0,
+    cancelId: 0,
+  });
+  if (choice.response !== 1) return null;
+  return backupService.deleteBackup(file);
+});
 ipcMain.handle("backup:select-restore", async (event) => {
   assertTrustedSender(event);
   if (!backupService) throw new Error("Backup service is unavailable.");
@@ -1179,10 +1436,17 @@ ipcMain.handle("backup:select-restore", async (event) => {
 ipcMain.handle("backup:restore", async (event, token: string) => {
   assertTrustedSender(event);
   if (!backupService) throw new Error("Backup service is unavailable.");
-  await Promise.all([scheduleCoordinator?.stop(), announcementService?.stop()]);
   let result: any;
-  try { result = await backupService.restore(token); }
-  catch (error) { scheduleCoordinator?.start(); announcementService?.start(); throw error; }
+  let preparing = false;
+  try {
+    result = await backupService.restore(token, async () => {
+      preparing = true;
+      await Promise.all([scheduleCoordinator?.stop(), announcementService?.stop()]);
+    });
+  } catch (error) {
+    if (preparing) { scheduleCoordinator?.start(); announcementService?.start(); }
+    throw error;
+  }
   setTimeout(() => { app.relaunch(); app.quit(); }, 1200);
   return result;
 });
@@ -1323,7 +1587,7 @@ ipcMain.handle("data:save", async (_e, input, validateOnly = false, replaceDefau
     const exceptionKey = `${e.date}:${e.scheduleId || "*"}`;
     if (exceptionDates.has(exceptionKey))
       throw new Error(
-        `Only one date exception may be configured for ${e.date}.`,
+        `Only one date exception may be configured for ${formatCalendarDate(e.date)}.`,
       );
     exceptionDates.add(exceptionKey);
   }
@@ -1427,6 +1691,63 @@ async function importAudioFiles(kind: "announcements" | "advertisements") {
   }
   return added;
 }
+async function clientAudioPath(kind: AudioKind, filename: string) {
+  const directory = path.join(await fs.realpath(app.getPath("userData")), kind);
+  if (await fs.realpath(directory) !== directory) throw new Error("Invalid audio directory.");
+  const file = path.join(directory, filename);
+  if (await fs.realpath(file) !== file) throw new Error("Invalid audio file location.");
+  return file;
+}
+async function readClientAudio(kind: AudioKind, id: string) {
+  const item = await findClientAudio(kind, id);
+  const file = await clientAudioPath(kind, item.file);
+  const handle = await fs.open(file, "r");
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size < 1 || info.size > audioLimit) throw new Error("Invalid audio file.");
+    const bytes = Buffer.alloc(info.size);
+    let received = 0;
+    while (received < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, received, bytes.length - received, received);
+      if (!bytesRead) throw new Error("Audio file changed while reading.");
+      received += bytesRead;
+    }
+    return { bytes, mime: item.file.endsWith(".wav") ? "audio/wav" : "audio/mpeg" };
+  } finally {
+    await handle.close();
+  }
+}
+async function findClientAudio(kind: AudioKind, id: string) {
+  const store = await readStore();
+  const item = store[kind].find((audio: any) => audio.id === id && audio.enabled === true);
+  if (!item || typeof item.file !== "string" || !/^[\w-]{36}\.(?:mp3|wav)$/.test(item.file))
+    throw new Error("Select an enabled announcement or advertisement.");
+  return item;
+}
+
+ipcMain.handle("client-sync:assignment", (event, target: unknown) => {
+  assertTrustedSender(event);
+  if (typeof target !== "string" || !/^[a-f0-9]{64}$/.test(target)) throw new Error("Invalid Client.");
+  return clientSync.assignment(target);
+});
+ipcMain.handle("client-sync:assign", async (event, target: unknown, input: unknown) => {
+  assertTrustedSender(event);
+  if (typeof target !== "string" || !clientAudio.list().some(device => device.id === target) || !isRecord(input))
+    throw new Error("Select a registered Client.");
+  const store = await readStore();
+  const valid = (ids: unknown, schedules: any[]): ids is string[] =>
+    Array.isArray(ids) && ids.length <= 500 && ids.every(id => typeof id === "string" && schedules.some(item => item.id === id));
+  if (!valid(input.announcements, store.announcementSchedules) || !valid(input.advertisements, store.advertisementSchedules))
+    throw new Error("Assignments contain an unknown schedule.");
+  const assignment: Assignment = { announcements: [...new Set(input.announcements)], advertisements: [...new Set(input.advertisements)] };
+  await clientSync.setAssignment(target, assignment);
+  return assignment;
+});
+
+ipcMain.handle("client-audio:list", event => {
+  assertTrustedSender(event);
+  return clientAudio.list();
+});
 async function readAudioFile(kind: "announcements" | "advertisements", id: string) {
   const diagnostic = async (level: "info" | "warn" | "error", message: string) => {
     if (kind === "advertisements") await addLog(level, `Advertisement audio: ${message}`).catch(() => undefined);
@@ -1453,7 +1774,10 @@ function publishAnnouncementStatus(status: AnnouncementServiceStatus) {
   publishAudioActivity();
 }
 function audioActivity() {
-  return rendererAudio.status(announcementService?.status());
+  const local = rendererAudio.status(announcementService?.status());
+  const remote = clientSpotify.activity();
+  return { announcement: local.announcement || remote.announcement, advertisement: local.advertisement || remote.advertisement,
+    blocked: local.blocked || remote.blocked };
 }
 function assertSpotifyControlsAvailable() {
   if (audioActivity().blocked || announcementService?.status().busy)
@@ -1463,7 +1787,11 @@ function publishAudioActivity() {
   const status = audioActivity();
   if (win && !win.isDestroyed() && !win.webContents.isDestroyed())
     win.webContents.send("audio:activity", status);
-  if (!shutdownLogging && audioResumePending && !status.blocked && !announcementService?.status().busy) {
+  if (!shutdownLogging && quietResumePending && !status.blocked && !announcementService?.status().busy) {
+    quietResumePending = false;
+    audioResumePending = false;
+    void restoreQuietSnapshot().catch(() => {});
+  } else if (!shutdownLogging && audioResumePending && !clientSpotify.ownsResume() && !status.blocked && !announcementService?.status().busy) {
     audioResumePending = false;
     void resumeSpotifyForAnnouncement().catch(error =>
       addLog("error", `Spotify could not resume after audio playback: ${redactSecrets(error)}`),
@@ -1487,14 +1815,33 @@ ipcMain.handle("lan-remote:revoke-pairings", async event => {
   assertTrustedSender(event);
   lanRemote.rotateAccessCode();
   await lanPairings.revokeAll();
+  clientAudio.clear();
+});
+ipcMain.handle("advertisements:dispatch", async (event, scheduleId: string, id: string, at: number) => {
+  assertTrustedSender(event);
+  if (!audioId(scheduleId) || !audioId(id) || !Number.isSafeInteger(at) || at % 60_000 !== 0 || at > Date.now() || Date.now() - at >= 60_000)
+    throw new Error("Invalid scheduled advertisement occurrence.");
+  const store = await readStore();
+  if (!store.advertisementSchedules.some(schedule => schedule.id === scheduleId && schedule.enabled && schedule.advertisementIds.includes(id)))
+    throw new Error("The scheduled advertisement is no longer enabled.");
+  if (shutdownLogging || store.settings.schedulerEnabled !== true || clientBlocked(store, at, at + 60_000).length) return;
+  const audio = await findClientAudio("advertisements", id);
+  for (const [key, claimedAt] of claimedAdvertisements) if (Date.now() - claimedAt >= 60_000) claimedAdvertisements.delete(key);
+  const key = scheduleId + ":" + at;
+  if (claimedAdvertisements.has(key) || Date.now() - at >= 60_000) return;
+  claimedAdvertisements.set(key, at);
+  await playScheduledAudio("advertisements", scheduleId, id, audio.volume ?? 100, at);
+  await addLog("info", `Scheduled advertisement completed locally: ${audio.name || id} (${key}).`);
 });
 ipcMain.handle("lan-remote:random-advertisement-times", (event, entries) => {
   assertTrustedSender(event);
   if (!Array.isArray(entries) || entries.length > 1000) return;
   randomAdvertisementTimes.clear();
+  nextAdvertisementIds.clear();
   for (const entry of entries) {
-    if (Array.isArray(entry) && typeof entry[0] === "string" && /^[\w-]{36}$/.test(entry[0]) && Number.isSafeInteger(entry[1]))
-      randomAdvertisementTimes.set(entry[0], entry[1]);
+    if (!Array.isArray(entry) || !audioId(entry[0])) continue;
+    if (Number.isSafeInteger(entry[1]) && entry[1] > 0) randomAdvertisementTimes.set(entry[0], entry[1]);
+    if (audioId(entry[2])) nextAdvertisementIds.set(entry[0], entry[2]);
   }
 });
 ipcMain.handle("lan-remote:configure", async (event, enabled) => {
@@ -1530,28 +1877,6 @@ ipcMain.handle("audio:resume-spotify", async event => {
   }
   await resumeSpotifyForAnnouncement();
 });
-async function playScheduledAnnouncement(event: AnnouncementOccurrence, audio: any, options: { resumeAfter: boolean }) {
-  const spotifyConnected = (await spotifyStatus()).connected;
-  const customWasPlaying = event.custom && options.resumeAfter && spotifyConnected ? !!(await currentPlayback())?.is_playing : false;
-  if (spotifyConnected) await pauseIfPlaying();
-  let player: BrowserWindow | null = null;
-  announcementAudioWindow = player;
-  try {
-    const source = await readAudioFile("announcements", audio.id);
-    player = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, autoplayPolicy: "no-user-gesture-required" } });
-    announcementAudioWindow = player;
-    await player.loadURL("about:blank");
-    const volume = Math.max(0, Math.min(100, Number(audio.volume ?? 100))) / 100;
-    // The only source is a validated app-owned audio file. The isolated window
-    // receives no preload and has no Node or application IPC capabilities.
-    await player.webContents.executeJavaScript(`(() => { const audio = new Audio(${JSON.stringify(source)}); audio.volume = ${volume}; window.__twcAnnouncementAudio = audio; return new Promise((resolve, reject) => { audio.onended = () => resolve(true); audio.onerror = () => reject(new Error("Announcement audio could not be decoded or played.")); audio.play().catch(reject); }); })()`);
-    await addLog("info", `Announcement audio completed: ${audio.name || audio.id} (${event.key}).`);
-  } finally {
-    if (player && !player.isDestroyed()) player.destroy();
-    if (announcementAudioWindow === player) announcementAudioWindow = null;
-    if (event.custom && options.resumeAfter && customWasPlaying) await resumeSpotifyForAnnouncement();
-  }
-}
 async function deleteAudioFile(kind: "announcements" | "advertisements", id: string) {
   if (typeof id !== "string" || !/^[\w-]{36}$/.test(id)) throw new Error("Invalid announcement.");
   const store = await readStore(); const item = store[kind].find((a: any) => a.id === id);
@@ -1600,6 +1925,17 @@ ipcMain.handle("scheduler:status", async (event) => {
     localTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
   };
 });
+ipcMain.handle("scheduler:today-playlist", async event => {
+  assertTrustedSender(event);
+  await storeMutation;
+  const store = await readStore();
+  return remoteScheduleSummary({
+    settings: store.settings,
+    schedules: store.schedules as Parameters<typeof remoteScheduleSummary>[0]["schedules"],
+    exceptions: store.exceptions as Parameters<typeof remoteScheduleSummary>[0]["exceptions"],
+    playlists: store.playlists as Parameters<typeof remoteScheduleSummary>[0]["playlists"],
+  }).todayPlaylist;
+});
 ipcMain.handle("device:info", (event) => {
   assertTrustedSender(event);
   return playbackDeviceInfo();
@@ -1620,143 +1956,67 @@ ipcMain.handle("window:action", (event, action) => {
     target.isMaximized() ? target.unmaximize() : target.maximize();
   else target.close();
 });
-ipcMain.handle("spotify:status", (event) => {
+ipcMain.handle("spotify:status", async (event) => {
   assertTrustedSender(event);
-  return spotifyStatus().then(status => ({ ...status, state: spotifyHealth.state, recoveryMessage: spotifyHealth.message }));
+  const profile = await spotifyStatus();
+  const health = spotifyHealth;
+  if (profile.connected) {
+    return { ...profile, state: health.connected ? health.state : "connected", recoveryMessage: health.connected ? health.message : undefined };
+  }
+  if (profile.expired) return { ...profile, state: "authentication-required" };
+  if ((await readToken())?.access_token) {
+    if (health.connected) return { ...profile, connected: true, state: health.state, recoveryMessage: health.message };
+    const failure = classifySpotifyHealth({ authenticated: true, error: profile.message });
+    return { ...profile, state: failure.state, recoveryMessage: failure.message };
+  }
+  return { ...profile, state: health.connected ? "disconnected" : health.state, recoveryMessage: health.connected ? undefined : health.message };
 });
 ipcMain.handle("spotify:disconnect", async (event) => {
   assertTrustedSender(event);
+  if (spotifyAuthorization) throw new Error("Finish or cancel Spotify authorization first.");
+  spotifyCredentialRevision++;
+  await spotifyRefreshInFlight?.catch(() => {});
   await deleteToken();
   observedPlayback = null;
   publishSpotifyHealth(classifySpotifyHealth({ authenticated: false }));
   await addLog("info", "Spotify disconnected.");
   return { connected: false, message: "Spotify disconnected." };
 });
-ipcMain.handle("spotify:connect", async (event) => {
+let spotifyAuthorization: AbortController | undefined;
+ipcMain.handle("spotify:cancel-connect", event => {
   assertTrustedSender(event);
-  const data = await readStore(),
-    clientId = String(data.settings.spotifyClientId || "").trim();
-  if (!clientId)
-    throw new Error("Add your Spotify Client ID in Settings first.");
-  const verifier = crypto.randomBytes(48).toString("base64url"),
-    challenge = crypto
-      .createHash("sha256")
-      .update(verifier)
-      .digest("base64url"),
-    state = crypto.randomBytes(16).toString("hex");
-  const server = http.createServer();
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  const address = server.address();
-  if (!address || typeof address === "string")
-    throw new Error("Could not start local Spotify callback.");
-  const redirect = `http://127.0.0.1:${address.port}/callback`;
-  const callback = new Promise<string>((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      server.close();
-      reject(new Error("Spotify authorization timed out."));
-    }, 180000);
-    server.on("request", (req, res) => {
-      if (
-        req.method !== "GET" ||
-        req.headers.host !== `127.0.0.1:${address.port}`
-      ) {
-        res.writeHead(400).end("Invalid local callback request.");
-        return;
-      }
-      try {
-        const result = validateOAuthCallback(
-          new URL(req.url || "/", redirect).toString(),
-          redirect,
-          state,
-        );
-        res
-          .writeHead(200, {
-            "Content-Type": "text/html; charset=utf-8",
-            "Content-Security-Policy":
-              "default-src 'none'; style-src 'unsafe-inline'",
-          })
-          .end(
-            result.code
-              ? "Spotify connected. You can close this window."
-              : "Spotify authorization received. You can close this window.",
-          );
-        clearTimeout(timeout);
-        server.close();
-        resolve(result.code);
-      } catch (error) {
-        const message = String(error).replace(/^Error: /, "");
-        res
-          .writeHead(400, { "Content-Type": "text/plain; charset=utf-8" })
-          .end(message);
-        clearTimeout(timeout);
-        server.close();
-        reject(error);
-      }
-    });
-  });
-  const scopes =
-    "user-read-private user-read-playback-state user-modify-playback-state playlist-read-private playlist-read-collaborative";
-  const auth = new URL("https://accounts.spotify.com/authorize");
-  Object.entries({
-    response_type: "code",
-    client_id: clientId,
-    redirect_uri: redirect,
-    code_challenge_method: "S256",
-    code_challenge: challenge,
-    state,
-    scope: scopes,
-  }).forEach(([k, v]) => auth.searchParams.set(k, v));
+  spotifyAuthorization?.abort();
+});
+ipcMain.handle("spotify:connect", async (event, configuredClientId?: unknown) => {
+  assertTrustedSender(event);
+  if (spotifyAuthorization) throw new Error("Spotify authorization is already in progress.");
+  if (!secureStorageAvailable()) throw new Error("Windows secure storage is unavailable. Spotify credentials cannot be saved.");
+  const authorization = new AbortController();
+  spotifyAuthorization = authorization;
   try {
-    await shell.openExternal(auth.toString());
-    const code = await callback;
-    const response = await fetch("https://accounts.spotify.com/api/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        code,
-        redirect_uri: redirect,
-        client_id: clientId,
-        code_verifier: verifier,
-      }),
-      signal: AbortSignal.timeout(15000),
+    const clientId = typeof configuredClientId === "string" ? configuredClientId.trim() : String((await readStore()).settings.spotifyClientId || "").trim();
+    const stage = (value: string) => { if (!event.sender.isDestroyed()) event.sender.send("spotify:authorization-stage", value); };
+    const token = await authorizeSpotify({ clientId, openBrowser: url => shell.openExternal(url), signal: authorization.signal, onStage: stage, fetcher: fetch });
+    const response = await fetch("https://api.spotify.com/v1/me", {
+      headers: { Authorization: "Bearer " + token.access_token },
+      signal: AbortSignal.any([authorization.signal, AbortSignal.timeout(15_000)]),
     });
-    const token = (await response.json()) as any;
-    if (!response.ok)
-      throw new Error(
-        token.error_description ||
-          token.error ||
-          `Spotify returned ${response.status}`,
-      );
-    if (
-      !token ||
-      typeof token.access_token !== "string" ||
-      !token.access_token ||
-      token.access_token.length > 8192 ||
-      !Number.isFinite(token.expires_in) ||
-      token.expires_in <= 0 ||
-      (token.refresh_token !== undefined &&
-        (typeof token.refresh_token !== "string" || token.refresh_token.length > 8192))
-    )
-      throw new Error("Spotify returned invalid credentials. Reconnect Spotify.");
-    await writeToken({
-      ...token,
-      scope: typeof token.scope === "string" ? token.scope : "",
-      client_id: clientId,
-      authorized_at: Date.now(),
-      expires_at: Date.now() + token.expires_in * 1000,
-    });
-    const status = await spotifyStatus();
-    if (!status.connected) throw new Error(status.message);
-    await addLog("info", "Spotify authorization verified.");
-    return status;
-  } catch (e) {
-    server.close();
-    await addLog("error", `Spotify connection failed: ${String(e)}`);
-    throw new Error(redactSecrets(e));
+    const profile = spotifyProfile(await readSpotifyResponse(response));
+    await spotifyRefreshInFlight?.catch(() => {});
+    authorization.signal.throwIfAborted();
+    spotifyCredentialRevision++;
+    await writeToken({ ...token, scope: typeof token.scope === "string" ? token.scope : "",
+      client_id: clientId, authorized_at: Date.now(), expires_at: Date.now() + token.expires_in * 1000 });
+    observedPlayback = null;
+    await addLog("info", "Spotify authorization verified.").catch(() => {});
+    void spotifyMonitorTick();
+    return profile;
+  } catch (error) {
+    const message = authorization.signal.aborted ? "Spotify authorization canceled. Try again when ready." : redactSecrets(error).replace(/^Error: /, "");
+    await addLog("warn", "Spotify authorization did not complete: " + message).catch(() => {});
+    throw new Error(message);
+  } finally {
+    spotifyAuthorization = undefined;
   }
 });
 ipcMain.handle("google:status", (event) => { assertTrustedSender(event); return googleToken().then(t => ({ connected: !!t?.refresh_token, message: t ? "Google account connected." : "Not connected. Configure an OAuth client ID and Google Business Profile API access." })); });
@@ -1856,25 +2116,8 @@ ipcMain.handle("spotify:playlists", async (event) => {
   const all: any[] = [];
   let offset = 0;
   while (offset <= 100000) {
-    const access = await validAccessToken();
-    const r = await fetch(
-      `https://api.spotify.com/v1/me/playlists?limit=50&offset=${offset}`,
-      {
-        headers: { Authorization: `Bearer ${access}` },
-        signal: AbortSignal.timeout(15000),
-      },
-    );
-    if (!r.ok) {
-      if (r.status === 401) await deleteToken();
-      throw new Error(
-        redactSecrets(spotifyHttpError(
-          r.status,
-          r.headers.get("Retry-After"),
-          await r.text(),
-        )),
-      );
-    }
-    const body = (await r.json()) as any;
+    const body = await spotifyRequest("GET", `/me/playlists?limit=50&offset=${offset}`, undefined, AbortSignal.timeout(15_000));
+    if (!Array.isArray(body?.items)) throw new Error("Spotify did not return a playlist list.");
     all.push(
       ...(body.items || []).map((p: any) => ({
         id: p.id,
@@ -1895,6 +2138,7 @@ async function spotifyRequest(
   endpoint: string,
   body?: unknown,
   signal?: AbortSignal,
+  beforeSend?: () => void,
 ): Promise<any | null> {
   try {
     return await requestSpotifyApi({
@@ -1902,9 +2146,9 @@ async function spotifyRequest(
       endpoint,
       body,
       signal,
+      beforeSend,
       getAccessToken: () => validAccessToken(),
       refreshAccessToken: () => validAccessToken(true),
-      onUnauthorized: deleteToken,
       onRetry: (attempt, status, retryAfter) => addLog("warn", `Spotify request retry ${attempt}/2${status ? ` after HTTP ${status}` : " after a temporary network failure"}${retryAfter ? `; Retry-After ${retryAfter}s` : ""}.`),
     });
   } catch (error) {
@@ -1915,6 +2159,48 @@ async function freshSpotifyDevices(signal?: AbortSignal) {
   const response = await spotifyRequest("GET", "/me/player/devices", undefined, signal);
   if (!Array.isArray(response?.devices)) throw new Error("Spotify did not return a fresh device list.");
   return response.devices;
+}
+async function changeClientPlaylist(playlistId: string) {
+  const audioBlocked = () => audioActivity().blocked || announcementService?.status().busy || clientSpotify.startingAudio();
+  const blocked = { status: 409, error: "Wait for the announcement or advertisement to finish before changing playlists." } as const;
+  if (audioBlocked()) return blocked;
+  if (spotifyCommandInFlight) return { status: 409, error: "A Spotify playback command is already running." } as const;
+  spotifyCommandInFlight = Promise.resolve();
+  try {
+    const { playlists } = await readStore();
+    if (!playlists.some(item => isRecord(item) && item.id === playlistId))
+      return { status: 404, error: "That playlist is no longer available in the Scheduler. Choose another playlist." } as const;
+    await verifyScheduledPlaybackScopes();
+    const playlistUri = spotifyPlaylistUri(playlistId);
+    const signal = AbortSignal.timeout(14_000);
+    let state: any;
+    let devices: any[] = [];
+    await startSpotifyPlayback({
+      playlistUri,
+      activeDeviceOnly: true,
+      getPlayback: async () => state = await spotifyRequest("GET", "/me/player", undefined, signal),
+      getDevices: async () => devices = await freshSpotifyDevices(signal),
+      transfer: async () => { throw new NoActiveSpotifyDeviceError(); },
+      play: async deviceId => {
+        const command = playlistPlaybackCommand(playlistUri, deviceId);
+        clientPlaylistWrite = spotifyRequest(command.method, command.endpoint, command.body, signal, () => {
+          if (audioBlocked()) throw new Error(blocked.error);
+        });
+        try { await clientPlaylistWrite; }
+        finally { clientPlaylistWrite = null; }
+      },
+    });
+    if (audioBlocked()) return blocked;
+    return { playback: observePlayback(state, devices) };
+  } catch (error) {
+    if (audioBlocked() || (error instanceof Error && error.message.includes(blocked.error))) return blocked;
+    if (error instanceof NoActiveSpotifyDeviceError)
+      return { status: 409, error: "No controllable Spotify device is active. Start Spotify playback on a device and try again." } as const;
+    await addLog("warn", `Client playlist change failed: ${redactSecrets(error)}`).catch(() => {});
+    return { status: 502, error: "Spotify could not confirm playback of the selected playlist. Check the Scheduler’s Spotify connection and try again." } as const;
+  } finally {
+    spotifyCommandInFlight = null;
+  }
 }
 async function logSpotifyDeviceSnapshot(devices: any[], stage: string, source: string) {
   await addLog("info", `Spotify ${source} device response (${stage}): ${JSON.stringify(sanitizeSpotifyDevices(devices))}`);
@@ -2099,14 +2385,17 @@ function publishSpotifyHealth(next: SpotifyMonitorSnapshot) {
   if (!changed) return;
   const { deviceKey: _previousDevice, ...safePrevious } = previous;
   const { deviceKey: _nextDevice, ...safeNext } = next;
-  void addLog("info", `Spotify connection state changed: ${safePrevious.state} -> ${safeNext.state}${next.deviceName ? `; device ${next.deviceName}` : ""}.`);
+  void addLog("info", `Spotify connection state changed: ${safePrevious.state} -> ${safeNext.state}${next.deviceName ? `; device ${next.deviceName}` : ""}.`).catch(() => {});
   for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send("spotify:health", safeNext);
 }
 async function spotifyMonitorTick() {
   if (spotifyHealthInFlight) return spotifyHealthInFlight;
   spotifyHealthInFlight = (async () => {
     const token = await readToken();
-    if (!token?.access_token) { publishSpotifyHealth(classifySpotifyHealth({ authenticated: false })); return; }
+    if (!token?.access_token) {
+      if (spotifyHealth.state !== "authentication-required") publishSpotifyHealth(classifySpotifyHealth({ authenticated: false }));
+      return;
+    }
     try {
       await validAccessToken();
       const response = await spotifyRequest("GET", "/me/player/devices");
@@ -2130,7 +2419,7 @@ async function recoverUnexpectedPlaybackStop() {
   const now = new Date(), day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][now.getDay()];
   const store = await readStore();
   const announcement = announcementService?.status();
-  if (rendererAudio.status().blocked) return;
+  if (audioActivity().blocked) return;
   const minute = now.getHours() * 60 + now.getMinutes();
   const schedule = (store.schedules as any[]).find(item => !item.quiet && item.enabled !== false && item.days?.includes(day) && /^\d{2}:\d{2}$/.test(item.start) && /^\d{2}:\d{2}$/.test(item.end) && minute >= Number(item.start.slice(0, 2)) * 60 + Number(item.start.slice(3)) && minute < Number(item.end.slice(0, 2)) * 60 + Number(item.end.slice(3)) && typeof item.playlistId === "string");
   if (!shouldRecoverUnexpectedStop({ previouslyPlaying: monitorPreviouslyPlaying === true, currentlyPlaying: false, schedulerEnabled: store.settings.schedulerEnabled === true, quiet: activeQuietSchedules(store.schedules as any, now).length > 0, announcementBusy: !!(announcement?.busy || announcement?.active), announcementWindowActive: !!announcement?.windowActive, activeMusicSchedule: !!schedule })) return;
@@ -2155,13 +2444,15 @@ async function verifyScheduledPlaybackScopes() {
   if (missing.length)
     throw new Error(`Spotify authorization is missing or does not report required permission(s): ${missing.join(", ")}. Reconnect Spotify and approve playback state and control access.`);
 }
-async function pauseIfPlaying(maxAttempts = 3) {
+async function pauseIfPlaying(maxAttempts = 3, device?: string) {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const state = await currentPlayback();
       if (!state?.is_playing) return false;
-      await spotifyRequest("PUT", "/me/player/pause");
+      if (device && state.device?.id !== device) throw new Error("Spotify changed devices before scheduled playback could pause it.");
+      const endpoint = device ? playbackCommand("pause", device).endpoint : "/me/player/pause";
+      await spotifyRequest("PUT", endpoint);
       await new Promise(resolve => setTimeout(resolve, 500));
       const confirmed = await currentPlayback();
       if (!confirmed?.is_playing) return true;
@@ -2175,7 +2466,7 @@ async function pauseIfPlaying(maxAttempts = 3) {
   throw lastError instanceof Error ? lastError : new Error(`Spotify pause command failed after ${maxAttempts} verification attempt${maxAttempts === 1 ? "" : "s"}.`);
 }
 async function resumeSpotifyForAnnouncement() {
-  if (rendererAudio.status().blocked) {
+  if (rendererAudio.status().blocked || clientSpotify.activity().blocked) {
     audioResumePending = true;
     return;
   }
@@ -2281,6 +2572,10 @@ async function executeScheduleBoundary(event: Boundary): Promise<void | { skippe
     const current = await readStore();
     if (activeQuietSchedules(current.schedules as any, new Date()).length)
       return { skipped: "Another Quiet Hours schedule remains active." };
+    if (audioActivity().blocked || announcementService?.status().busy) {
+      quietResumePending = true;
+      return;
+    }
     await restoreQuietSnapshot();
     return;
   }

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'">
+<title>Synchronized configuration</title>
+<link rel="stylesheet" href="connection.css">
+<script src="sync.js" defer></script>
+</head>
+<body class="sync-page">
+<main>
+  <header class="sync-heading">
+    <div>
+      <h1>Synchronized configuration</h1>
+      <p class="note">Read-only settings from the Scheduler.</p>
+    </div>
+    <button id="sync" type="button">Sync now</button>
+  </header>
+  <section class="sync-overview" aria-label="Synchronization status">
+    <b id="sync-connection" role="status"></b>
+    <p id="status" role="status"></p>
+    <p id="sync-error" role="alert" hidden></p>
+  </section>
+  <p id="sync-empty" class="note">Waiting for the first synchronization.</p>
+  <div id="configuration" class="sync-groups"></div>
+</main>
+</body>
+</html>

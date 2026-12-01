@@ -1,21 +1,18 @@
+import { parseClockTime } from '../remote-client/date-format.mjs';
+
 const weekdayMap = { MONDAY: 'Mon', TUESDAY: 'Tue', WEDNESDAY: 'Wed', THURSDAY: 'Thu', FRIDAY: 'Fri', SATURDAY: 'Sat', SUNDAY: 'Sun' };
 export const businessDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 export function normalizeBusinessTime(value) {
   const text = String(value ?? '').trim().toUpperCase().replace(/\s+/g, ' ');
-  let match = text.match(/^(\d{1,2})(?::([0-5]\d))?(?::00)?\s*(AM|PM)$/);
-  let hour; let minute;
-  if (match) {
-    hour = Number(match[1]); minute = Number(match[2] || 0);
-    if (hour < 1 || hour > 12) throw new Error(`Invalid time: ${value}`);
-    hour = (hour % 12) + (match[3] === 'PM' ? 12 : 0);
-  } else {
-    match = text.match(/^(\d{1,2}):([0-5]\d)(?::00)?$/);
-    if (!match) throw new Error(`Invalid time: ${value}`);
-    hour = Number(match[1]); minute = Number(match[2]);
-    if (hour > 23) throw new Error(`Invalid time: ${value}`);
+  const display = text.match(/^(\d{1,2})(?::([0-5]\d))?(?::00)?\s*(AM|PM)$/);
+  if (display) {
+    const normalized = parseClockTime(`${display[1]}:${display[2] || '00'} ${display[3]}`);
+    if (normalized) return normalized;
   }
-  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  const stored = text.match(/^(\d{1,2}):([0-5]\d)(?::00)?$/);
+  if (!stored || Number(stored[1]) > 23) throw new Error(`Invalid time: ${value}`);
+  return `${stored[1].padStart(2, '0')}:${stored[2]}`;
 }
 const apiTime = value => normalizeBusinessTime(`${value.hours || 0}:${String(value.minutes || 0).padStart(2, '0')}`);
 

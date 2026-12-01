@@ -5,8 +5,10 @@ import { isIPv4 } from "node:net";
 import { networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import path from "node:path";
 import { remotePage, remoteScript, remoteStyles } from "./lan-remote-page";
-import type { remoteScheduleSummary } from "./lan-remote-dashboard";
+import type { remoteScheduleSummary, UpcomingAction } from "./lan-remote-dashboard";
 import type { SpotifyConnectionState } from "./spotify-monitor";
+import type { ClientSync } from "./client-sync";
+import { audioKind, audioId, type AudioKind, type ClientAudioQueue } from "./client-audio";
 import type { LanPairings } from "./lan-pairing";
 
 const PORT = 38942;
@@ -19,24 +21,31 @@ type Command = "play" | "pause" | "next" | "volume";
 type Network = { address: string; netmask: string };
 type Playback = {
   available: boolean; playing: boolean; track: string | null; device: string | null; deviceActive: boolean;
-  volume: number | null; supportsVolume: boolean;
+  volume: number | null; supportsVolume: boolean; playlistId: string | null;
 };
 type Dashboard = ReturnType<typeof remoteScheduleSummary> & {
   spotify: SpotifyConnectionState;
   announcement: boolean;
   advertisement: boolean;
   blocked: string | null;
+  upcomingActions?: UpcomingAction[];
+  spotifyRunning?: boolean | null;
   brandName?: string;
   brandLogoRevision?: string;
+  playlists?: { id: string; name: string }[];
 };
+type PlaylistChange = { playback: unknown } | { status: 404 | 409 | 502; error: string };
 type Dependencies = {
   playback: () => Promise<unknown>;
   control: (command: Command, value?: number) => Promise<unknown>;
+  changePlaylist?: (playlistId: string) => Promise<PlaylistChange>;
   blocked: () => string | null | Promise<string | null>;
-  dashboard: () => Promise<Dashboard>;
+  dashboard: (pairingToken?: string) => Promise<Dashboard>;
   theme?: { stylesheet: string; assetDirectory: string };
   brandLogo?: () => Promise<{ bytes: Buffer; mime: string } | null>;
   pairings?: LanPairings;
+  clientSync?: ClientSync;
+  clientAudio?: { queue: ClientAudioQueue; read: (kind: AudioKind, id: string) => Promise<{ bytes: Buffer; mime: string }> };
 };
 
 function isPrivate(address: string) {
@@ -72,6 +81,7 @@ const assets = new Map([
   ["/remote.js", ["text/javascript; charset=utf-8", remoteScript]],
 ]);
 const themeAssets = new Map([
+  ["/client-modal.css", "text/css; charset=utf-8"],
   ["/branding/twc-stafford-logo.png", "image/png"],
   ["/spotify.png", "image/png"],
   ...["Regular", "Medium", "SemiBold", "Bold"].map(weight => [`/fonts/Poppins-${weight}.ttf`, "font/ttf"] as const),
@@ -91,11 +101,13 @@ function playbackView(value: any): Playback {
   return {
     available,
     playing: value?.is_playing === true,
-    track: track && artists ? `${track} — ${artists}` : track,
+    track: track && artists ? `${track}  |  ${artists}` : track,
     device: activeDevice || selectedDevice,
     deviceActive: !!activeDevice,
     volume: available && validVolume(volume) ? volume : null,
     supportsVolume: available && value?.device?.supports_volume === true,
+    playlistId: typeof value?.context?.uri === "string"
+      ? /^spotify:playlist:([A-Za-z0-9]{22})$/.exec(value.context.uri)?.[1] ?? null : null,
   };
 }
 
@@ -141,17 +153,20 @@ export class LanRemote {
     const token = randomBytes(32).toString("base64url");
     const clients = new Map<string, number>();
     let total = 0;
+    const audioClients = new Map<string, number>();
+    let audioTotal = 0;
     let windowStarted = Date.now();
     let cached: { view: Playback; expires: number } | undefined;
     let reading: Promise<Playback> | undefined;
     let revision = 0;
     let controlling = false;
+    let audioTransfers = 0;
     this.publishPlayback = value => {
       revision++;
       cached = { view: playbackView(value), expires: Date.now() + 8000 };
     };
     const themeFiles = new Map<string, Buffer>();
-    const view = async (raw?: unknown) => {
+    const view = async (pairingToken?: string, raw?: unknown) => {
       if (raw !== undefined) cached = { view: playbackView(raw), expires: Date.now() + 8000 };
       if (!cached || Date.now() >= cached.expires) {
         if (!reading) {
@@ -168,20 +183,26 @@ export class LanRemote {
           })]);
         }
       }
-      const dashboard = await this.deps.dashboard();
+      const dashboard = await this.deps.dashboard(pairingToken);
       const playback = dashboard.spotify === "disconnected" || dashboard.spotify === "authentication-required"
         ? playbackView(null) : cached && Date.now() < cached.expires ? cached.view : playbackView(null);
-      const { spotify, announcement, advertisement, blocked, schedulerEnabled, quiet, nextAction, timeZone, defaultPlaylist, todayPlaylists, brandName, brandLogoRevision } = dashboard;
+      const { spotify, announcement, advertisement, blocked, schedulerEnabled, quiet, nextAction, timeZone, defaultPlaylist, defaultPlaylistTracks, todayPlaylists, todayExceptions, todayPlaylist, spotifyRunning, brandName, brandLogoRevision } = dashboard;
+      const { playlistId, ...playbackStatus } = playback;
       return {
-        ...playback, spotify, announcement, advertisement, blocked, schedulerEnabled, quiet, timeZone, defaultPlaylist, todayPlaylists,
+        ...playbackStatus, spotify, announcement, advertisement, blocked, schedulerEnabled, quiet, timeZone, defaultPlaylist, defaultPlaylistTracks, todayPlaylists, todayExceptions, todayPlaylist,
+        ...(dashboard.playlists ? { playlists: dashboard.playlists,
+          currentPlaylist: dashboard.playlists.find(item => item.id === playlistId)?.name ?? null } : {}),
+        ...(spotifyRunning !== undefined ? { spotifyRunning } : {}),
         ...(brandName ? { brandName: text(brandName) } : {}),
         ...(brandLogoRevision ? { brandLogoRevision } : {}),
-        nextAction: nextAction ? { description: nextAction.description, name: nextAction.name, at: nextAction.at } : null,
+        nextAction,
+        ...(dashboard.upcomingActions ? { upcomingActions: dashboard.upcomingActions } : {}),
       };
     };
     const reply = (res: ServerResponse, status: number, data: unknown) =>
       res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" }).end(JSON.stringify(data));
     const handle = async (req: IncomingMessage, res: ServerResponse) => {
+      const receivedAt = Date.now();
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("X-Content-Type-Options", "nosniff");
       res.setHeader("Referrer-Policy", "no-referrer");
@@ -193,17 +214,26 @@ export class LanRemote {
           req.headers.forwarded || req.headers["x-forwarded-for"]) {
         return reply(res, 403, { error: "This connection is not allowed." });
       }
-      if (Date.now() - windowStarted >= 60_000) { clients.clear(); total = 0; windowStarted = Date.now(); }
-      if (++total > 240 || (clients.get(peer) || 0) >= 60) {
+      const route = req.url || "";
+      const audioRoute = !!this.deps.clientAudio && route.startsWith("/api/client-audio.");
+      if (Date.now() - windowStarted >= 60_000) {
+        clients.clear();
+        audioClients.clear();
+        total = 0;
+        audioTotal = 0;
+        windowStarted = Date.now();
+      }
+      const bucket = audioRoute ? audioClients : clients;
+      const requests = audioRoute ? ++audioTotal : ++total;
+      if (requests > (audioRoute ? 960 : 240) || (bucket.get(peer) || 0) >= 60) {
         res.setHeader("Retry-After", Math.max(1, Math.ceil((60_000 - (Date.now() - windowStarted)) / 1000)));
         return reply(res, 429, { error: "Too many requests. Try again shortly." });
       }
-      clients.set(peer, (clients.get(peer) || 0) + 1);
+      bucket.set(peer, (bucket.get(peer) || 0) + 1);
       if (req.headers["transfer-encoding"] || (req.headers["content-length"] && req.headers["content-length"] !== "0")) {
         res.setHeader("Connection", "close");
         return reply(res, 400, { error: "Requests must have an empty body." });
       }
-      const route = req.url || "";
       const asset = req.method === "GET" && assets.get(route);
       if (asset) return res.writeHead(200, { "Content-Type": asset[0] }).end(asset[1]);
       const theme = this.deps.theme;
@@ -227,11 +257,20 @@ export class LanRemote {
       const statusRequest = route === "/api/playback.getStatus" && req.method === "GET";
       const logoRequest = route === "/brand-logo" && req.method === "GET" && this.deps.brandLogo;
       const volumeRequest = req.method === "POST" && (route === "/api/playback.volume" || route.startsWith("/api/playback.volume?"));
+      const playlistRequest = req.method === "POST" && this.deps.changePlaylist &&
+        /^\/api\/playback\.playlist(?:\?|$)/.test(route);
       const command = volumeRequest ? "volume" : req.method === "POST" && commandRoutes.get(route as Parameters<typeof commandRoutes.get>[0]);
       const pairing = this.deps.pairings;
       const createPairing = !!pairing && req.method === "POST" && route === "/api/pairing.create";
       const revokePairing = !!pairing && req.method === "POST" && route === "/api/pairing.revoke";
-      if (!statusRequest && !command && !logoRequest && !createPairing && !revokePairing)
+      const clientAudio = this.deps.clientAudio;
+      const audioPoll = clientAudio && req.method === "POST" && /^\/api\/client-audio\.poll(?:\?|$)/.test(route);
+      const audioFile = clientAudio && req.method === "GET" && /^\/api\/client-audio\.file\?/.test(route);
+      const sync = this.deps.clientSync;
+      const syncManifest = sync && req.method === "GET" && /^\/api\/client-audio\.sync(?:\?|$)/.test(route);
+      const syncFile = sync && req.method === "GET" && /^\/api\/client-audio\.sync-file\?/.test(route);
+      const syncReport = sync && req.method === "POST" && /^\/api\/client-audio\.report\?/.test(route);
+      if (!statusRequest && !command && !playlistRequest && !logoRequest && !createPairing && !revokePairing && !audioPoll && !audioFile && !syncManifest && !syncFile && !syncReport)
         return reply(res, 404, { error: "Unknown remote operation." });
       const authorization = req.headers.authorization || "";
       const expected = Buffer.from(`Bearer ${this.accessCode}`, "ascii");
@@ -240,41 +279,158 @@ export class LanRemote {
       const deviceToken = authorization.startsWith("Pairing ") ? authorization.slice(8) : "";
       const paired = !createPairing && !!deviceToken && !!pairing && await pairing.allows(deviceToken);
       if (this.server !== server || req.socket.destroyed) return;
+      if (statusRequest && deviceToken && !paired)
+        return reply(res, 401, { error: "Pairing is invalid, expired, or revoked." });
       if (createPairing && accessCode) {
         const token = await pairing.issue();
-        return token ? reply(res, 201, { token }) : reply(res, 409, { error: "PC 1 has reached its pairing limit." });
+        return token ? reply(res, 201, { token }) : reply(res, 409, { error: "Admin has reached its pairing limit." });
       }
       if (revokePairing && paired) {
         await pairing.revoke(deviceToken);
+        clientAudio?.queue.revoke(deviceToken);
         return res.writeHead(204).end();
       }
       if ((!accessCode && !paired) || createPairing || revokePairing)
-        return reply(res, 401, { error: "Enter a valid access code from PC 1 Settings." });
+        return reply(res, 401, { error: "Enter a valid access code from Admin Settings." });
+      if (sync && (syncManifest || syncFile || syncReport)) {
+        if (!paired) return reply(res, 401, { error: "Desktop Client pairing required." });
+        const query = new URLSearchParams(route.split("?")[1]);
+        if (syncManifest) {
+          const manifest = await sync.manifest(deviceToken);
+          if (!await pairing?.allows(deviceToken)) return reply(res, 401, { error: "Pairing is no longer valid." });
+          if (query.get("version") === manifest.version) return res.writeHead(304).end();
+          return reply(res, 200, manifest);
+        }
+        if (syncReport) {
+          const id = query.get("id") || "";
+          const phase = query.get("phase") || "";
+          const kind = query.get("kind");
+          const at = Number(query.get("at"));
+          if (!/^[a-f0-9]{64}$/.test(id) || !["Starting", "Playing", "Completed", "Failed", "Interrupted", "Skipped"].includes(phase) ||
+              !audioKind(kind) || !Number.isSafeInteger(at) || at < 1 || at > Date.now() + 120_000)
+            return reply(res, 400, { error: "Invalid execution report." });
+          await sync.report(deviceToken, id, phase, at, kind);
+          return res.writeHead(204).end();
+        }
+        const hash = query.get("hash") || "";
+        if (!/^[a-f0-9]{64}$/.test(hash)) return reply(res, 404, { error: "Media unavailable." });
+        if (audioTransfers >= 2) return reply(res, 503, { error: "Client media delivery is busy." });
+        audioTransfers++;
+        try {
+          const media = await sync.file(deviceToken, hash);
+          if (!media || !await pairing?.allows(deviceToken)) return reply(res, 404, { error: "Media unavailable." });
+          if (this.server !== server || req.socket.destroyed) return;
+          if (res.destroyed) return;
+          await new Promise<void>(resolve => {
+            res.once("close", resolve);
+            res.writeHead(200, { "Content-Type": media.mime, "Content-Length": media.bytes.length }).end(media.bytes, resolve);
+          });
+          return;
+        } catch {
+          return reply(res, 404, { error: "Media unavailable." });
+        } finally { audioTransfers--; }
+      }
+      if (clientAudio && (audioPoll || audioFile)) {
+        if (!paired) return reply(res, 401, { error: "Desktop Client pairing required." });
+        const query = new URLSearchParams(route.split("?")[1]);
+        const id = query.get("id");
+        if (audioPoll) {
+          if (id !== null && !audioId(id)) return reply(res, 400, { error: "Invalid playback session." });
+          const timing = Object.fromEntries(["preparationReceivedAt", "receivedAt", "readyAt", "startedAt", "completedAt"].flatMap(key => {
+            const value = Number(query.get(key));
+            return Number.isSafeInteger(value) && Math.abs(value - receivedAt) < 3600_000 ? [[key, value]] : [];
+          }));
+          const sample = query.get("rtt");
+          const rtt = sample === null ? NaN : Number(sample);
+          let state = clientAudio.queue.poll(deviceToken, peer, id, query.get("phase"), query.get("started") === "1", timing,
+            Number.isFinite(rtt) && rtt >= 0 ? Math.min(rtt, 1000) : undefined);
+          const version = query.get("version");
+          if (version !== null && String(state.version) === version) {
+            const closed = new AbortController();
+            const cancel = () => closed.abort();
+            res.once("close", cancel);
+            await clientAudio.queue.wait(deviceToken, Number(version), closed.signal);
+            res.off("close", cancel);
+            if (res.destroyed || this.server !== server) return;
+            if (!await pairing?.allows(deviceToken)) return reply(res, 401, { error: "Pairing is no longer valid." });
+            state = clientAudio.queue.poll(deviceToken, peer, null, null);
+          }
+          const serverTime = Date.now();
+          if (state.command) clientAudio.queue.markSent(deviceToken, state.command.id, serverTime);
+          return reply(res, 200, { ...state, receivedAt, serverTime, ...(sync ? { revision: sync.notice() } : {}) });
+        }
+        if (audioTransfers >= 2) return reply(res, 503, { error: "Client audio delivery is busy." });
+        const job = audioId(id) && clientAudio.queue.claim(deviceToken, id);
+        if (!job) return reply(res, 404, { error: "Audio session is unavailable." });
+        audioTransfers++;
+        let reading = true;
+        let closed = false;
+        res.once("close", () => {
+          closed = true;
+          if (!reading) audioTransfers--;
+        });
+        try {
+          const { bytes, mime } = await clientAudio.read(job.kind, job.audioId);
+          if (this.server !== server || req.socket.destroyed) return;
+          const validPairing = await pairing?.allows(deviceToken);
+          if (this.server !== server || req.socket.destroyed) return;
+          if (!validPairing || job.stop || job.phase !== "Downloading")
+            return reply(res, 404, { error: "Audio session is unavailable." });
+          return res.writeHead(200, { "Content-Type": mime, "Content-Length": bytes.length }).end(bytes);
+        } catch {
+          return reply(res, 404, { error: "Audio file is unavailable." });
+        } finally {
+          reading = false;
+          if (closed) audioTransfers--;
+        }
+      }
       if (logoRequest) {
         const logo = await logoRequest();
         if (!logo) return reply(res, 404, { error: "No custom logo is available." });
         return res.writeHead(200, { "Content-Type": logo.mime }).end(logo.bytes);
       }
-      if (!command) return reply(res, 200, { status: await view() });
+      const dashboardToken = paired ? deviceToken : undefined;
+      if (!command && !playlistRequest) {
+        let timeout: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const status = await Promise.race([view(dashboardToken), new Promise<never>((_, reject) => {
+            timeout = setTimeout(() => reject(new Error("Dashboard status timed out")), 6000);
+            timeout.unref();
+          })]);
+          if (!res.destroyed) return reply(res, 200, { status });
+        }
+        catch {
+          if (!res.destroyed && !res.headersSent) return reply(res, 503, { error: "Scheduler dashboard is temporarily unavailable." });
+        } finally { clearTimeout(timeout); }
+        return;
+      }
       const volume = volumeRequest ? Number(/^\/api\/playback\.volume\?percent=(100|[1-9]?\d)$/.exec(route)?.[1]) : undefined;
       if (volumeRequest && !validVolume(volume))
         return reply(res, 400, { error: "Spotify volume must be a whole number from 0 to 100." });
+      const playlistId = playlistRequest ? /^\/api\/playback\.playlist\?id=([A-Za-z0-9]{22})$/.exec(route)?.[1] : undefined;
+      if (playlistRequest && !paired) return reply(res, 401, { error: "Desktop Client pairing required." });
+      if (playlistRequest && !playlistId) return reply(res, 400, { error: "Invalid Spotify playlist selection." });
       const blocked = await this.deps.blocked();
       if (this.server !== server || req.socket.destroyed) return;
       if (paired && !await pairing.allows(deviceToken)) return reply(res, 401, { error: "Pairing is no longer valid." });
       if (this.server !== server || req.socket.destroyed) return;
       if (blocked || controlling) {
-        return reply(res, 409, { error: blocked || "A playback command is in progress.", status: await view() });
+        return reply(res, 409, { error: blocked || "A playback command is in progress.", status: await view(dashboardToken) });
       }
       controlling = true;
       revision++;
       try {
-        const result = await this.deps.control(command, volume);
-        return reply(res, 200, { status: await view(result === undefined ? null : result) });
+        let result: unknown;
+        if (playlistId && this.deps.changePlaylist) {
+          const changed = await this.deps.changePlaylist(playlistId);
+          if ("error" in changed) return reply(res, changed.status, { error: changed.error });
+          result = changed.playback;
+        } else if (command) result = await this.deps.control(command, volume);
+        return reply(res, 200, { status: await view(dashboardToken, result === undefined ? null : result) });
       } catch {
         cached = undefined;
         const reason = await this.deps.blocked();
-        if (reason) return reply(res, 409, { error: reason, status: await view() });
+        if (reason) return reply(res, 409, { error: reason, status: await view(dashboardToken) });
         return reply(res, 502, { error: "Spotify could not complete the playback command." });
       } finally {
         controlling = false;
@@ -293,13 +449,13 @@ export class LanRemote {
     this.server = server;
     await new Promise<void>(resolve => {
       server.once("close", resolve);
-      server.on("error", () => {
+      server.on("error", (error: NodeJS.ErrnoException) => {
         if (this.server === server) {
           this.server = null;
           this.endpoint = null;
           this.accessCode = "";
           this.publishPlayback = undefined;
-          this.error = `Could not start LAN remote access on port ${this.port}.`;
+          this.error = `Could not listen on ${network.address}:${this.port}${error.code ? ` (${error.code})` : ""}.`;
         }
         resolve();
       });
@@ -320,6 +476,7 @@ export class LanRemote {
     this.endpoint = null;
     this.accessCode = "";
     this.publishPlayback = undefined;
+    this.deps.clientAudio?.queue.clear();
     if (!server) return;
     await new Promise<void>(resolve => {
       server.close(() => resolve());

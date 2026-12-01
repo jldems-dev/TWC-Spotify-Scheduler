@@ -20,6 +20,8 @@ Create an app in the [Spotify Developer Dashboard](https://developer.spotify.com
 
 **Release blocker:** Spotify's Developer Policy prohibits products targeted at businesses or retail employees and prohibits public playback from a business. This app is a Stafford workplace music scheduler, so its Spotify playback integration is not suitable for production use in that setting without written authorization. Use a properly licensed commercial music service or obtain the required authorization before release. See [Spotify's Developer Policy](https://developer.spotify.com/policy).
 
+Register `http://127.0.0.1:8888/callback` exactly as written in the Spotify Developer Dashboard. The Scheduler listens on loopback port 8888 during authorization.
+
 Playlist refresh retrieves the current user's playlists in pages and stores IDs, names, track totals, and artwork URLs. Default and schedule playlist IDs persist locally.
 
 ## Google Business Profile hours
@@ -46,11 +48,15 @@ Electron uses context isolation, disabled Node integration, and a sandboxed prel
 
 ## TWC Spotify Client
 
+Run `npm run dev:client` from the repository root to open only the Client. Local connection and sync screens reload when their source files change. Restart the Client for its main-process or preload changes. The connected dashboard is served by the Scheduler’s Electron process. After changing dashboard files such as `electron/lan-remote-page.ts`, stop and rerun `npm run dev` on the Scheduler so it recompiles and serves the updated page. The Client reconnects to that server.
+
 On the Scheduler computer, open **Settings ? LAN Remote** and enable LAN remote access. The same settings tab shows the latest published Client version, its Windows download link, and the installer SHA-256.
 
 On another Windows computer on the same trusted network, run the Client installer and open **TWC Spotify Client**. Enter the Scheduler Server Address and access code shown in the Scheduler's LAN Remote settings. The Client stores the pairing with Windows secure storage and reconnects when it is opened again.
 
-Build the independent Client installer with `npm run package:remote:win`. It produces `release-remote/TWC Spotify Client Setup.exe`. The Client has its own version in `remote-client/package.json`. Its release workflow runs for a matching `client-v<version>` tag and publishes `TWC-Spotify-Client-Setup.exe` and `client.yml` without marking that release as the repository?s latest Scheduler release. The Scheduler continues to use its own `v<version>` tags and `latest.yml`.
+Build the independent Client installer with `npm run package:remote:win`. It produces `release-remote/TWC Spotify Client Setup.exe`. For a Client release, set the version in `remote-client/package.json` and use a matching stable `client-v<version>` tag. The Client workflow publishes `TWC-Spotify-Client-Setup.exe` and its SHA-512 update metadata in `client.yml` to that tag. The Scheduler keeps its own `v<version>` tags and `latest.yml`, and remains the repository’s latest release.
+
+The installed Windows Client checks for releases at startup and every four hours. Open **Connection Settings → Updates** to check manually, view release notes, download an update, and confirm installation. The Client waits for announcements and advertisements to finish before it installs and restarts. Existing versions that lack the updater need a one-time manual installation of an updater-enabled Client over the existing installation.
 
 The installed Client checks GitHub on startup. When it offers an update, choose **Download update**, then **Install and restart**, or choose **Later**. Keep using the same Windows account so the Client can read the saved pairing. Install the first updater-enabled Client manually when upgrading from a version that does not check for updates.
 

@@ -4,18 +4,19 @@ import path from "node:path";
 export type AnnouncementOccurrence = { schedule: any; boundary: "start" | "end"; custom?: boolean; audioId: string; key: string };
 export type AnnouncementRun = { key: string; scheduleId: string; scheduleName: string; audioId: string; boundary: string; status: "running" | "completed" | "failed" | "skipped"; attempts: number; updatedAt: string; reason?: string };
 type AnnouncementStore = { schedules: any[]; announcements: any[] };
+type SpotifySnapshot = { device: string; context?: string; track?: string };
 type Dependencies = {
   stateFile: string;
   getStore: () => Promise<AnnouncementStore>;
-  execute: (event: AnnouncementOccurrence, audio: any, options: { resumeAfter: boolean }) => Promise<void>;
+  execute: (event: AnnouncementOccurrence, audio: any, options: { resumeAfter: boolean; at?: number }) => Promise<void>;
   playback: () => Promise<any>;
-  pause: () => Promise<boolean>;
-  resume: () => Promise<void>;
+  pause: () => Promise<boolean | SpotifySnapshot | undefined>;
+  resume: (snapshot?: SpotifySnapshot) => Promise<void>;
   log: (level: "info" | "warn" | "error", message: string) => Promise<unknown> | unknown;
   onStatus?: (status: AnnouncementServiceStatus) => void;
 };
 export type AnnouncementServiceStatus = { running: boolean; busy: boolean; active: string | null; windowActive: boolean; last: AnnouncementRun | null; error: string | null };
-type Ledger = { version: 1; runs: AnnouncementRun[]; windowWasPlaying: boolean; windowActive: boolean };
+type Ledger = { version: 1; runs: AnnouncementRun[]; windowWasPlaying: boolean; windowActive: boolean; windowSnapshot?: SpotifySnapshot };
 const emptyLedger = (): Ledger => ({ version: 1, runs: [], windowWasPlaying: false, windowActive: false });
 const dateStamp = () => new Date().toISOString();
 const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -29,7 +30,7 @@ function occursOn(schedule: any, date: Date) {
   return schedule.repeat === "yearly" ? date >= anchor && date.getMonth() === month - 1 && date.getDate() === day : localDateKey(date) === schedule.date;
 }
 export { occursOn as announcementOccursOn };
-function announcementEventsAt(schedules: any[], now: Date): AnnouncementOccurrence[] {
+export function announcementEventsAt(schedules: any[], now: Date): AnnouncementOccurrence[] {
   const date = localDateKey(now), time = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
   return (schedules || []).filter(schedule => schedule.enabled && occursOn(schedule, now)).flatMap(schedule => {
     if (schedule.date) return schedule.time === time ? [{ schedule, boundary: "start" as const, custom: true, audioId: schedule.announcementId, key: `${schedule.id}:start:${date}:${time}` }] : [];
@@ -58,6 +59,7 @@ export class AnnouncementService {
   private lastDiagnostic: { message: string; at: number } | null = null;
   constructor(private deps: Dependencies) {}
   status(): AnnouncementServiceStatus { return { running: !!this.timer && !this.stopping, busy: this.busy, active: this.active, windowActive: this.ledger.windowActive, last: this.last, error: this.error }; }
+  hasRun(key: string) { return this.ledger.runs.some(run => run.key === key); }
   private publish() { this.deps.onStatus?.(this.status()); }
   private async report(level: "info" | "warn" | "error", message: string) {
     const now = Date.now();
@@ -65,7 +67,13 @@ export class AnnouncementService {
     this.lastDiagnostic = { message, at: now };
     await this.deps.log(level, message);
   }
-  private async persist() {
+  private writes = Promise.resolve();
+  private persist() {
+    const work = this.writes.then(() => this.writeLedger());
+    this.writes = work.catch(() => {});
+    return work;
+  }
+  private async writeLedger() {
     await fs.mkdir(path.dirname(this.deps.stateFile), { recursive: true });
     this.ledger.runs = this.ledger.runs.slice(-2000);
     const temp = `${this.deps.stateFile}.${process.pid}.tmp`;
@@ -113,7 +121,8 @@ export class AnnouncementService {
         try {
           const state = await this.deps.playback();
           this.ledger.windowWasPlaying = !!state?.is_playing;
-          if (this.ledger.windowWasPlaying) await this.deps.pause();
+          const paused = this.ledger.windowWasPlaying ? await this.deps.pause() : undefined;
+          this.ledger.windowSnapshot = typeof paused === "object" ? paused : undefined;
         } catch (e) {
           this.error = `Could not pause Spotify for the announcement window: ${String(e)}`;
           await this.deps.log("error", this.error);
@@ -122,18 +131,18 @@ export class AnnouncementService {
         await this.persist();
       }
       const events = announcementEventsAt(schedules, now) as AnnouncementOccurrence[];
-      for (let index = 0; index < events.length; index++) {
-        const event = events[index];
-        if (this.ledger.runs.some(run => run.key === event.key)) continue;
+      for (const [index, event] of events.entries()) {
+        if (this.hasRun(event.key)) continue;
         if (index > 0 || this.active) { await this.record(event, "skipped", "Overlapping announcement occurrence; only one is run at a time."); continue; }
         const audio = (data.announcements || []).find((item: any) => item.id === event.audioId && item.enabled);
         if (!audio) { await this.record(event, "failed", "Announcement audio record is missing or disabled."); continue; }
         const otherWindowActive = schedules.some(schedule => schedule.id !== event.schedule.id && !schedule.date && schedule.enabled && schedule.days?.includes(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][now.getDay()]) && now.getHours() * 60 + now.getMinutes() >= Number(schedule.start?.slice(0, 2)) * 60 + Number(schedule.start?.slice(3)) && now.getHours() * 60 + now.getMinutes() < Number(schedule.end?.slice(0, 2)) * 60 + Number(schedule.end?.slice(3)));
         const resumeAfter = event.custom ? !inWindow : (event.boundary === "end" && !otherWindowActive);
         const run: AnnouncementRun = { key: event.key, scheduleId: event.schedule.id, scheduleName: event.schedule.name, audioId: event.audioId, boundary: event.boundary, status: "running", attempts: 1, updatedAt: dateStamp() };
-        this.ledger.runs.push(run); this.active = event.key; this.last = run; this.error = null; await this.persist(); this.publish();
+        this.ledger.runs.push(run);
+        this.active = event.key; this.last = run; this.error = null; await this.persist(); this.publish();
         try {
-          await this.deps.execute(event, audio, { resumeAfter });
+          await this.deps.execute(event, audio, { resumeAfter, at: now.getTime() });
           run.status = "completed"; run.reason = undefined; run.updatedAt = dateStamp(); this.last = run;
           this.error = null;
           await this.deps.log("info", `Announcement ${event.boundary} completed for "${event.schedule.name}" (${event.key}).`);
@@ -147,7 +156,11 @@ export class AnnouncementService {
       }
       if (!inWindow) {
         if (this.ledger.windowWasPlaying) {
-          try { await this.deps.resume(); this.ledger.windowWasPlaying = false; }
+          try {
+            await this.deps.resume(this.ledger.windowSnapshot);
+            this.ledger.windowWasPlaying = false;
+            this.ledger.windowSnapshot = undefined;
+          }
           catch (e) { this.error = `Could not resume Spotify after the announcement window: ${String(e)}`; await this.report("error", this.error); }
         }
         if (this.ledger.windowActive) { this.ledger.windowActive = false; await this.persist(); }

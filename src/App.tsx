@@ -32,9 +32,12 @@ import {
 import {
   schedulesConflict,
   validateSchedule,
-  nextScheduledAction,
-  formatLocalDateTime,
+  dashboardNextAction,
 } from "./schedule.mjs";
+import { DashboardPlaylistCard, DashboardStatusUnit } from "../electron/dashboard-cards";
+import { DateField } from "./DateField";
+import { TimeField } from "./TimeField";
+import { formatCalendarDate, formatClockTime, formatLocalDateTime, formatLogDateTimes, formatSpecialHoursName } from "../remote-client/date-format.mjs";
 import {
   parseBusinessHours,
   importHoursAsSchedules,
@@ -58,6 +61,7 @@ import {
   saveAdvertisementSchedule,
   removeAdvertisementSchedule,
   setAdvertisementScheduleEnabled,
+  advertisementInWindow, fixedAdvertisementDue,
 } from "../electron/advertisement-schedule";
 type Page =
   | "Home"
@@ -71,6 +75,7 @@ type Schedule = {
   id: string;
   name: string;
   days: string[];
+  dates?: string[];
   date?: string;
   repeat?: "never" | "daily" | "weekly" | "monthly" | "yearly";
   start: string;
@@ -199,6 +204,156 @@ function LanRemoteSettings() {
   );
 }
 
+function ClientAssignments({ announcementSchedules, advertisementSchedules }: {
+  announcementSchedules: { id: string; name: string; date?: string; enabled?: boolean }[];
+  advertisementSchedules: { id: string; name: string; type?: "weekly" | "random" | "repeat"; enabled?: boolean }[];
+}) {
+  const [clients, setClients] = useState<Awaited<ReturnType<typeof window.twc.clientAudioList>>>([]);
+  const [device, setDevice] = useState("");
+  const [assignment, setAssignment] = useState<{ announcements: string[]; advertisements: string[] } | null>(null);
+  const [notice, setNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const selectedClient = clients.find(client => client.id === device);
+  const selected = {
+    announcements: announcementSchedules.filter(schedule => assignment?.announcements.includes(schedule.id)).length,
+    advertisements: advertisementSchedules.filter(schedule => assignment?.advertisements.includes(schedule.id)).length,
+  };
+  const groups = [
+    {
+      kind: "announcements", title: "Announcement schedules", icon: Megaphone, empty: "No announcement schedules available.",
+      schedules: announcementSchedules.map(schedule => ({
+        ...schedule, description: schedule.date ? "Specific date announcement" : "Weekly announcement",
+      })),
+    },
+    {
+      kind: "advertisements", title: "Advertisement schedules", icon: ListMusic, empty: "No advertisement schedules available.",
+      schedules: advertisementSchedules.map(schedule => ({
+        ...schedule, description: schedule.type === "random" ? "Random intervals" : schedule.type === "repeat" ? "Fixed repeat interval" : "Weekly playback times",
+      })),
+    },
+  ] as const;
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => void window.twc.clientAudioList().then(items => { if (active) setClients(items); }).catch(() => {});
+    refresh();
+    const timer = window.setInterval(refresh, 3000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    if (device) void window.twc.clientSyncAssignment(device)
+      .then(value => { if (active) setAssignment(value); })
+      .catch(() => { if (active) setNotice({ kind: "error", text: "Could not load Client assignments." }); });
+    return () => { active = false; };
+  }, [device]);
+
+  async function save() {
+    if (!assignment || busy) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const saved = await window.twc.clientSyncAssign(device, {
+        announcements: assignment.announcements.filter(id => announcementSchedules.some(item => item.id === id)),
+        advertisements: assignment.advertisements.filter(id => advertisementSchedules.some(item => item.id === id)),
+      });
+      setAssignment(saved);
+      setNotice({ kind: "success", text: "Client assignments saved." });
+    } catch (error) {
+      setNotice({ kind: "error", text: `Could not save assignments. ${error instanceof Error ? error.message : String(error)}` });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="panel form-panel client-assignments" aria-labelledby="client-assignments-title">
+      <header>
+        <h3 id="client-assignments-title">Client Schedule Assignments</h3>
+        <p>Choose which announcement and advertisement schedules play on this Client.</p>
+      </header>
+      <div className="client-assignment-device">
+        <label className="client-assignment-picker">
+          <span>Connected Client</span>
+          <select value={device} disabled={busy} onChange={event => {
+            setAssignment(null);
+            setNotice(null);
+            setDevice(event.target.value);
+          }}>
+            <option value="">Select a Client</option>
+            {clients.map(client => <option key={client.id} value={client.id}>
+              {client.address} ({client.id.slice(0, 6)}) ? {client.online ? "Online" : "Offline"}
+            </option>)}
+            {device && !selectedClient && <option value={device}>Unavailable Client ({device.slice(0, 6)})</option>}
+          </select>
+        </label>
+        {device && (
+          <div className="client-assignment-identity">
+            <span className="client-assignment-address">
+              <Monitor size={16} aria-hidden="true" />
+              <b>{selectedClient?.address || "IP address unavailable"}</b>
+              <span className="client-assignment-connection">
+                <i className={selectedClient?.online ? "connected-dot" : "disconnected-dot"} aria-hidden="true" />
+                {selectedClient?.online ? "Online" : "Offline"}
+              </span>
+            </span>
+            <span className="client-assignment-id">Device ID <code>{device}</code></span>
+          </div>
+        )}
+      </div>
+      {device && !assignment && !notice && <p className="client-assignment-feedback" role="status">Loading assignments?</p>}
+      {assignment && <>
+        <div className="client-assignment-groups">
+          {groups.map(({ kind, title, icon: Icon, empty, schedules }) => (
+            <section className="client-assignment-card" aria-labelledby={`client-assignments-${kind}`} key={kind}>
+              <div className="client-assignment-card-heading">
+                <span className="client-assignment-icon"><Icon size={19} aria-hidden="true" /></span>
+                <h4 id={`client-assignments-${kind}`}>{title}</h4>
+                <span className="client-assignment-count">{selected[kind]} selected</span>
+              </div>
+              {schedules.length === 0 ? <p className="client-assignment-empty">{empty}</p> : (
+                <div className="client-assignment-rows">
+                  {schedules.map(schedule => {
+                    const checked = assignment[kind].includes(schedule.id);
+                    return (
+                      <label className="client-assignment-row" data-selected={checked} key={schedule.id}>
+                        <input type="checkbox" checked={checked} disabled={busy} onChange={event => {
+                          const checked = event.target.checked;
+                          setNotice(null);
+                          setAssignment(current => current && ({ ...current, [kind]: checked
+                            ? [...current[kind], schedule.id] : current[kind].filter(id => id !== schedule.id) }));
+                        }} />
+                        <Icon size={16} aria-hidden="true" />
+                        <span className="client-assignment-row-copy">
+                          <b>{schedule.name}</b>
+                          <span>{schedule.description}{schedule.enabled === false ? " ? Disabled" : ""}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ))}
+        </div>
+        <div className="client-assignment-footer">
+          <p aria-live="polite"><b>{selected.announcements + selected.advertisements}</b> total selected</p>
+          <button type="button" className="primary" disabled={busy} onClick={() => void save()}>
+            {busy ? "Saving?" : "Save Assignments"}
+          </button>
+        </div>
+      </>}
+      {notice && (
+        <p className="client-assignment-feedback" data-kind={notice.kind} role={notice.kind === "error" ? "alert" : "status"}>
+          {notice.kind === "success" && <Check size={16} aria-hidden="true" />}
+          {notice.text}
+        </p>
+      )}
+    </section>
+  );
+}
+
 function RemoteControllerDownload() {
   const [installer, setInstaller] = useState<Awaited<ReturnType<typeof window.twc.remoteInstaller>>>();
   const [error, setError] = useState(false);
@@ -257,10 +412,12 @@ export default function App() {
     [playbackStage, setPlaybackStage] = useState(""),
     [volumeDraft, setVolumeDraft] = useState<number | null>(null),
     [localNow, setLocalNow] = useState(() => new Date()),
+    [todayPlaylist, setTodayPlaylist] = useState({ title: "Loading today’s playlist…", detail: "" }),
     [toast, setToast] = useState(""),
     [modal, setModal] = useState<Schedule | null | false>(false),
-    [exceptionModal, setExceptionModal] = useState(false),
-    [busy, setBusy] = useState(false),
+    [exceptionModal, setExceptionModal] = useState<"new" | number | null>(null),
+    [spotifyAuthorizationStage, setSpotifyAuthorizationStage] = useState<"starting" | "waiting" | "connecting" | null>(null),
+    [spotifyAuthorizationError, setSpotifyAuthorizationError] = useState(""),
     [drawerOpen, setDrawerOpen] = useState(false);
   const [announcementBusy, setAnnouncementBusy] = useState(false),
     [announcementAudio, setAnnouncementAudio] =
@@ -393,6 +550,7 @@ export default function App() {
   const playbackSyncVersion = useRef(0);
   const playbackRequestInFlight = useRef(false);
   const playbackActionLock = useRef(false);
+  const spotifyAuthorizationPending = useRef(false);
   const weeklyCsvInput = useRef<HTMLInputElement>(null);
   const holidayCsvInput = useRef<HTMLInputElement>(null);
   const [pendingDefaultPlaylist, setPendingDefaultPlaylist] = useState<string | null>(null);
@@ -479,14 +637,13 @@ export default function App() {
       notify(`Advertisement finished, but Spotify could not be resumed: ${String(error).replace(/^Error: /, "")}`);
     });
   }
-  const playAdvertisement = async (id: string, source: "test" | "scheduled") => {
-    if (source === "test" && activeTestAdvertisementId === id) {
+  const testAdvertisement = async (id: string) => {
+    if (activeTestAdvertisementId === id) {
       logAdvertisementTest("info", "test stopped by user");
       stopTestAdvertisement();
       return false;
     }
     if (advertisementAudioRef.current || advertisementTestBusy.current) {
-      if (source === "scheduled") return false;
       stopTestAdvertisement();
     }
     const generation = ++advertisementTestGeneration.current;
@@ -495,13 +652,13 @@ export default function App() {
     try {
       if (typeof id !== "string" || !/^[\w-]{36}$/.test(id)) throw new Error("The advertisement ID is invalid.");
       if (announcementPlayback.current.active || announcementWindowActive(data.announcementSchedules || [], new Date())) {
-        if (source === "test") notify("Advertisement preview is unavailable during a scheduled announcement.");
+        notify("Advertisement preview is unavailable during a scheduled announcement.");
         return false;
       }
       const scheduler = await window.twc.schedulerStatus();
       if (!isCurrent()) return false;
       if (scheduler.quiet) {
-        if (source === "test") notify("Advertisement preview is blocked during Quiet Hours.");
+        notify("Advertisement preview is blocked during Quiet Hours.");
         return false;
       }
       const item = (data.advertisements || []).find((entry: any) => entry.id === id);
@@ -522,15 +679,15 @@ export default function App() {
       const audio = new Audio(src);
       audio.volume = Math.max(0, Math.min(100, Number(advertisementVolumeDrafts[id] ?? item.volume ?? 100))) / 100;
       advertisementAudioRef.current = audio;
-      if (source === "test") setActiveTestAdvertisementId(id);
+      setActiveTestAdvertisementId(id);
       const finish = (success: boolean) => {
         if (!isCurrent()) return;
         advertisementAudioRef.current = null;
         setActiveTestAdvertisementId(null);
         advertisementTestBusy.current = false;
-        logAdvertisementTest(success ? "info" : "error", `${source} playback ${success ? "completed" : "failed"}; advertisement ID ${id}`);
+        logAdvertisementTest(success ? "info" : "error", `test playback ${success ? "completed" : "failed"}; advertisement ID ${id}`);
         restoreSpotifyAfterAdvertisement(finishRendererAudio("advertisement", generation));
-        if (!success && source === "test") notify("The advertisement preview could not be played. Check that the audio file is valid.");
+        if (!success) notify("The advertisement preview could not be played. Check that the audio file is valid.");
       };
       audio.onended = () => finish(true);
       audio.onerror = () => finish(false);
@@ -539,22 +696,21 @@ export default function App() {
       await audio.play();
       if (!isCurrent()) return false;
       if (audio.paused) throw new Error("The audio player did not enter the playing state.");
-      logAdvertisementTest("info", `${source} playback started; advertisement ID ${id}; Spotify paused`);
+      logAdvertisementTest("info", `test playback started; advertisement ID ${id}; Spotify paused`);
       return true;
     } catch (error) {
       if (!isCurrent()) return false;
       advertisementAudioRef.current = null;
       setActiveTestAdvertisementId(null);
       advertisementTestBusy.current = false;
-      logAdvertisementTest("error", `${source} playback failed; ${String(error)}`);
+      logAdvertisementTest("error", `test playback failed; ${String(error)}`);
       restoreSpotifyAfterAdvertisement(finishRendererAudio("advertisement", generation));
-      if (source === "test") notify(`Advertisement preview failed: ${String(error).replace(/^Error: /, "")}`);
+      notify(`Advertisement preview failed: ${String(error).replace(/^Error: /, "")}`);
       return false;
     } finally {
       if (isCurrent()) advertisementTestBusy.current = false;
     }
   };
-  const testAdvertisement = (id: string) => void playAdvertisement(id, "test");
   useEffect(() => {
     if (!activeTestAdvertisementId) return;
     let checkInFlight = false;
@@ -851,21 +1007,13 @@ export default function App() {
   useEffect(() => {
     const randomKey = (scheduleId: string) => `twc-advertisement-random-next:${scheduleId}`;
     const randomMinutes = (schedule: any) => Math.floor(Math.random() * (schedule.maxIntervalMinutes - schedule.minIntervalMinutes + 1)) + schedule.minIntervalMinutes;
-    const dayIndex = (date: Date) => (date.getDay() + 6) % 7;
-    const inWindow = (schedule: any, date: Date) => {
-      const day = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][dayIndex(date)];
-      const minute = date.getHours() * 60 + date.getMinutes();
-      const [startHour, startMinute] = schedule.start.split(":").map(Number);
-      const [endHour, endMinute] = schedule.end.split(":").map(Number);
-      return schedule.enabled && schedule.days.includes(day) && minute >= startHour * 60 + startMinute && minute < endHour * 60 + endMinute;
-    };
-    const chooseAdvertisement = (schedule: any, occurrenceKey: string) => {
+    const chooseAdvertisement = (schedule: any, advance = true) => {
       const ids = (schedule.advertisementIds || []).filter((id: string) => (data.advertisements || []).some((item: any) => item.id === id && item.enabled));
       if (!ids.length) return null;
       if (!schedule.rotate || ids.length === 1) return ids[0];
       const countKey = `twc-advertisement-rotation:${schedule.id}`;
       const count = Number(localStorage.getItem(countKey) || 0);
-      localStorage.setItem(countKey, String(count + 1));
+      if (advance) localStorage.setItem(countKey, String(count + 1));
       return ids[count % ids.length];
     };
     const tick = () => {
@@ -874,17 +1022,10 @@ export default function App() {
       if (advertisementLastTick.current?.getTime() === minute.getTime()) return;
       advertisementLastTick.current = minute;
       for (const schedule of data.advertisementSchedules || []) {
-        if (!schedule.enabled || !inWindow(schedule, now)) continue;
-        let due = false;
+        if (!advertisementInWindow(schedule, now)) continue;
+        let due = fixedAdvertisementDue(schedule, now);
         let occurrenceKey = `${schedule.id}:${minute.getTime()}`;
-        if (schedule.type === "weekly") {
-          const clock = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-          due = schedule.times?.includes(clock) === true;
-        } else if (schedule.type === "repeat") {
-          const [hour, mins] = schedule.start.split(":").map(Number);
-          const elapsed = now.getHours() * 60 + now.getMinutes() - (hour * 60 + mins);
-          due = elapsed >= 0 && elapsed % schedule.repeatIntervalMinutes === 0;
-        } else if (schedule.type === "random") {
+        if (schedule.type === "random") {
           const storageKey = randomKey(schedule.id);
           let nextAt = Number(localStorage.getItem(storageKey) || 0);
           if (!nextAt) {
@@ -908,17 +1049,18 @@ export default function App() {
         if (advertisementClaimed.current.has(claimKey) || localStorage.getItem(claimKey)) continue;
         advertisementClaimed.current.add(claimKey);
         localStorage.setItem(claimKey, "1");
-        const id = chooseAdvertisement(schedule, occurrenceKey);
+        const id = chooseAdvertisement(schedule);
         if (!id) {
           void window.twc.log("error", `Scheduled advertisement audio is missing or disabled for "${schedule.name}".`);
           continue;
         }
-        void playAdvertisement(id, "scheduled");
+        void window.twc.dispatchScheduledAdvertisement(schedule.id, id, minute.getTime()).catch(error => window.twc.log("error", `Scheduled advertisement dispatch failed: ${String(error)}`));
       }
-      const randomTimes: [string, number][] = (data.advertisementSchedules || [])
-        .filter((schedule: any) => schedule.enabled && schedule.type === "random")
-        .map((schedule: any) => [schedule.id, Number(localStorage.getItem(randomKey(schedule.id)) || 0)]);
-      void window.twc.reportRandomAdvertisementTimes(randomTimes).catch(() => undefined);
+      const upcoming: [string, number, string | null][] = (data.advertisementSchedules || [])
+        .filter((schedule: any) => schedule.enabled)
+        .map((schedule: any) => [schedule.id, schedule.type === "random" ? Number(localStorage.getItem(randomKey(schedule.id)) || 0) : 0,
+          chooseAdvertisement(schedule, false)]);
+      void window.twc.reportRandomAdvertisementTimes(upcoming).catch(() => undefined);
     };
     tick();
     const timer = window.setInterval(tick, 1000);
@@ -1000,7 +1142,7 @@ export default function App() {
     window.twc.brandingLoad().then(setBranding).catch(() => undefined);
     window.twc
       .spotifyStatus()
-      .then(setSpotify)
+      .then(applySpotifyStatus)
       .catch((e) => setSpotify({ connected: false, message: String(e) }));
     void (window.twc as any)
       .googleStatus()
@@ -1030,8 +1172,16 @@ export default function App() {
     };
   }, []);
   useEffect(() => window.twc.onSpotifyHealth((status: any) => {
-    setSpotify((current: any) => ({ ...current, ...status }));
+    setSpotify((current: any) => ({
+      ...current,
+      ...status,
+      recoveryMessage: status.message,
+      name: status.state === "disconnected" || status.state === "authentication-required" ? undefined : current.name,
+    }));
     if (status.state === "authentication-required" || status.state === "no-playback-device") setPlaybackError(status.message);
+  }), []);
+  useEffect(() => window.twc.onSpotifyAuthorizationStage(stage => {
+    if (spotifyAuthorizationPending.current) setSpotifyAuthorizationStage(stage);
   }), []);
   useEffect(() => window.twc.onSpotifyPlaybackStage(setPlaybackStage), []);
   useEffect(() => {
@@ -1103,12 +1253,25 @@ export default function App() {
     data.settings.googleSyncMinutes,
   ]);
   const nextSchedule = useMemo(
-    () =>
-      data.settings.schedulerEnabled
-        ? nextScheduledAction(data.schedules, localNow, data.exceptions || [])
-        : null,
-    [data.settings.schedulerEnabled, data.schedules, data.exceptions, localNow],
+    () => dashboardNextAction(data.settings, data.schedules, data.exceptions || [], localNow),
+    [data.settings, data.schedules, data.exceptions, localNow],
   );
+  const dashboardMinute = Math.floor(localNow.getTime() / 60_000);
+  useEffect(() => {
+    if (page !== "Home") return;
+    if (typeof window.twc.todayPlaylist !== "function") {
+      setTodayPlaylist({ title: "Today’s playlist unavailable", detail: "Restart the Scheduler to update this card." });
+      return;
+    }
+    let active = true;
+    void window.twc.todayPlaylist().then(playlist => {
+      if (active) setTodayPlaylist(playlist);
+    }).catch(() => {
+      if (active) setTodayPlaylist({ title: "Today’s playlist unavailable", detail: "" });
+    });
+    return () => { active = false; };
+  }, [page, dashboardMinute, data.schedules, data.exceptions, data.playlists, data.settings.schedulerEnabled,
+    data.settings.defaultPlaylist, data.settings.timezone]);
   useEffect(() => {
     let active = true;
     let lastStatusCheck = 0;
@@ -1123,7 +1286,7 @@ export default function App() {
         void window.twc
           .spotifyStatus()
           .then((status) => {
-            if (active) setSpotify(status);
+            if (active) applySpotifyStatus(status);
           })
           .catch(() => undefined);
       }
@@ -1191,7 +1354,7 @@ export default function App() {
       if (/authorization|reconnect/i.test(message))
         void window.twc
           .spotifyStatus()
-          .then(setSpotify)
+          .then(applySpotifyStatus)
           .catch(() => setSpotify({ connected: false, message }));
     } finally {
       playbackActionLock.current = false;
@@ -1204,30 +1367,39 @@ export default function App() {
     setVolumeDraft(null);
     await playbackControl("volume", value);
   }
+  function applySpotifyStatus(status: Awaited<ReturnType<typeof window.twc.spotifyStatus>>) {
+    setSpotify((current: any) => ({ ...status, name: status.name || (status.connected ? current.name : undefined) }));
+  }
   async function connect() {
-    setBusy(true);
+    if (spotifyAuthorizationPending.current) return;
+    spotifyAuthorizationPending.current = true;
+    setSpotifyAuthorizationStage("starting");
+    setSpotifyAuthorizationError("");
     try {
-      const status = await window.twc.spotifyConnect();
+      const status = await window.twc.spotifyConnect(data.settings.spotifyClientId || "");
       setSpotify(status);
-      const ps = await window.twc.playlists();
-      const next = { ...data, playlists: ps };
-      setData((current: any) => ({ ...current, playlists: ps }));
-      await window.twc.save(next);
-      notify("Spotify account verified and playlists loaded.");
     } catch (e) {
-      notify(String(e));
-      void window.twc.log(
-        "error",
-        `Spotify connection or playlist loading failed: ${String(e)}`,
-      );
+      setSpotifyAuthorizationError(String(e).replace(/^Error: .*?Error: |^Error: /, ""));
+      return;
     } finally {
-      setBusy(false);
+      spotifyAuthorizationPending.current = false;
+      setSpotifyAuthorizationStage(null);
+    }
+    try {
+      const playlists = await window.twc.playlists();
+      const latest = await window.twc.load();
+      await window.twc.save({ ...latest, playlists });
+      setData((current: any) => ({ ...current, playlists }));
+      notify("Spotify account verified and playlists loaded.");
+    } catch (error) {
+      notify(`Spotify connected. Playlist loading failed: ${String(error).replace(/^Error: /, "")}`);
     }
   }
   async function disconnect() {
     try {
       const status = await window.twc.spotifyDisconnect();
       setSpotify(status);
+      setSpotifyAuthorizationError("");
       setPlayback(null);
       setPlaybackError("");
       notify(status.message);
@@ -1682,7 +1854,7 @@ export default function App() {
         </div>
       </aside>
       <main className="main" lang="en-AU" spellCheck={true}>
-        <div className="content">
+        <div className={page === "Audio Manager" ? "content audio-manager-page" : "content"}>
           {page === "Home" && (
             <>
               <section className="welcome">
@@ -1704,9 +1876,9 @@ export default function App() {
                   <div>
                     <b>{({ connected: "Connected", disconnected: "Disconnected", reconnecting: "Reconnecting", "authentication-required": "Authentication Required", "no-playback-device": "No Playback Device", "playback-error": "Playback Error" } as any)[spotify.state] || (spotify.connected ? "Connected" : "Disconnected")}</b>
                     <span>
-                      {spotify.state === "no-playback-device" || !spotify.connected
-                        ? (spotify.recoveryMessage || spotify.message)
-                        : `Spotify account  |  ${spotify.name || "Connected"}`}
+                      {spotify.connected
+                        ? spotify.name || (spotify.state === "no-playback-device" ? spotify.recoveryMessage : "Spotify profile unavailable")
+                        : spotify.recoveryMessage || spotify.message}
                     </span>
                   </div>
                   <img
@@ -1718,119 +1890,83 @@ export default function App() {
                 </button>
               </section>
               <section className="status-card">
-                <div className="status-unit">
-                  <label>CURRENT STATUS</label>
-                  <div className="status-line">
-                    <span className="round-icon">
-                      <Play fill="currentColor" />
-                    </span>
-                    <div>
-                      <b>
-                        {playback?.is_playing
-                          ? "Playing"
-                          : playbackPending
-                            ? (
-                                {
-                                  "transfer-requested": "Transfer requested",
-                                  "device-switching": "Device switching",
-                                  "playback-starting": "Playback starting",
-                                } as any
-                              )[playbackStage] || "Playback starting"
-                            : playbackStage === "playback-failed"
-                              ? "Playback failed"
-                              : playback?.device?.is_active
-                                ? "Paused"
-                                : playback?.device?.is_usable
-                                  ? "Ready"
-                                  : spotify.connected
-                                    ? "Unavailable"
-                                    : "Disconnected"}
-                      </b>
-                      <span>
-                        {playback?.item
-                          ? `${playback.item.name}  |  ${playback.item.artists?.map((a: any) => a.name).join(", ")}`
-                          : playbackError ||
-                            (playback?.device?.is_usable
-                              ? `Ready on ${playback.device.name}`
+                <DashboardStatusUnit label="CURRENT STATUS" icon={Play} iconClass="round-icon" fill="currentColor">
+                  <b>
+                    {playback?.is_playing
+                      ? "Playing"
+                      : playbackPending
+                        ? (
+                            {
+                              "transfer-requested": "Transfer requested",
+                              "device-switching": "Device switching",
+                              "playback-starting": "Playback starting",
+                            } as any
+                          )[playbackStage] || "Playback starting"
+                        : playbackStage === "playback-failed"
+                          ? "Playback failed"
+                          : playback?.device?.is_active
+                            ? "Paused"
+                            : playback?.device?.is_usable
+                              ? "Ready"
                               : spotify.connected
-                                ? "Waiting for an available Spotify playback device"
-                                : "Connect Spotify to control playback")}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-                <div className="status-unit">
-                  <label>PLAYBACK DEVICE</label>
-                  <div className="status-line">
-                    <span className="square-icon">
-                      <Monitor size={29} />
-                    </span>
-                    <div>
-                      <b>
-                        {playback?.activeDeviceName || "No active Spotify device"}
-                      </b>
-                      <div className="spotify-container">
-                        <span className="spotify-process-status">
-                          {deviceInfo.spotifyRunning === null ? (
-                            "Local Spotify status unavailable."
-                          ) : (
-                            <>
-                              <i
-                                className={
-                                  deviceInfo.spotifyRunning
-                                    ? "spotify-status-dot is-open"
-                                    : "spotify-status-dot is-closed"
-                                }
-                                aria-hidden="true"
-                              />
-                              Spotify is{" "}
-                              {deviceInfo.spotifyRunning ? "Open" : "Closed"}
-                            </>
-                          )}
-                        </span>
-                        {deviceInfo.spotifyRunning === false && (
-                          <button
-                            type="button"
-                            className="spotify-open-button"
-                            onClick={() => void openSpotifyDesktop()}
-                            disabled={openingSpotify || spotifyControlsBlocked}
-                          >
-                            {openingSpotify ? "Opening..." : "Open Spotify"}
-                          </button>
-                        )}
-                      </div>
-                      {spotifyOpenError && (
-                        <span className="spotify-open-error" role="status">
-                          {spotifyOpenError}
-                        </span>
+                                ? "Unavailable"
+                                : "Disconnected"}
+                  </b>
+                  <span>
+                    {playback?.item
+                      ? `${playback.item.name}  |  ${playback.item.artists?.map((a: any) => a.name).join(", ")}`
+                      : playbackError ||
+                        (playback?.device?.is_usable
+                          ? `Ready on ${playback.device.name}`
+                          : spotify.connected
+                            ? "Waiting for an available Spotify playback device"
+                            : "Connect Spotify to control playback")}
+                  </span>
+                </DashboardStatusUnit>
+                <DashboardStatusUnit label="PLAYBACK DEVICE" icon={Monitor} iconClass="square-icon" size={29}>
+                  <b>
+                    {playback?.activeDeviceName || "No active Spotify device"}
+                  </b>
+                  <div className="spotify-container">
+                    <span className="spotify-process-status">
+                      {deviceInfo.spotifyRunning === null ? (
+                        "Local Spotify status unavailable."
+                      ) : (
+                        <>
+                          <i
+                            className={
+                              deviceInfo.spotifyRunning
+                                ? "spotify-status-dot is-open"
+                                : "spotify-status-dot is-closed"
+                            }
+                            aria-hidden="true"
+                          />
+                          Spotify is{" "}
+                          {deviceInfo.spotifyRunning ? "Open" : "Closed"}
+                        </>
                       )}
-                    </div>
-                  </div>
-                </div>
-                <div className="status-unit">
-                  <label>NEXT SCHEDULED ACTION</label>
-                  <div className="status-line">
-                    <span className="square-icon blue-icon">
-                      <CalendarDays size={28} />
                     </span>
-                    <div>
-                      <b>
-                        {nextSchedule
-                          ? formatLocalDateTime(nextSchedule.at)
-                          : data.settings.schedulerEnabled
-                            ? "No upcoming scheduled action"
-                            : "Scheduler disabled"}
-                      </b>
-                      <span>
-                        {nextSchedule
-                          ? `${nextSchedule.schedule.name}  |  ${nextSchedule.boundary}${!data.settings.defaultPlaylist && nextSchedule.exception?.type === "replace" ? "  |  date replacement" : ""}`
-                          : data.settings.schedulerEnabled
-                            ? "Configure a schedule to get started"
-                            : "Enable the scheduler in Settings to run actions"}
-                      </span>
-                    </div>
+                    {deviceInfo.spotifyRunning === false && (
+                      <button
+                        type="button"
+                        className="spotify-open-button"
+                        onClick={() => void openSpotifyDesktop()}
+                        disabled={openingSpotify || spotifyControlsBlocked}
+                      >
+                        {openingSpotify ? "Opening..." : "Open Spotify"}
+                      </button>
+                    )}
                   </div>
-                </div>
+                  {spotifyOpenError && (
+                    <span className="spotify-open-error" role="status">
+                      {spotifyOpenError}
+                    </span>
+                  )}
+                </DashboardStatusUnit>
+                <DashboardStatusUnit label="NEXT SCHEDULED ACTION" icon={CalendarDays} iconClass="square-icon blue-icon" size={28}>
+                  <b>{nextSchedule.title}</b>
+                  <span>{nextSchedule.description}</span>
+                </DashboardStatusUnit>
               </section>
               <section
                 className="playback-controls"
@@ -1935,7 +2071,7 @@ export default function App() {
                 </span>
               </section>
               <section className="playlist-row">
-                <InfoCard
+                <DashboardPlaylistCard
                   icon={Music2}
                   label="DEFAULT PLAYLIST"
                   title={defaultList?.name || "No playlist selected"}
@@ -1946,11 +2082,11 @@ export default function App() {
                   }
                   onClick={() => setPage("Playlists")}
                 />
-                <InfoCard
+                <DashboardPlaylistCard
                   icon={ListMusic}
                   label="TODAY'S PLAYLIST / EXCEPTION"
-                  title={defaultList?.name || "No playlist assigned"}
-                  detail="No exception set"
+                  title={todayPlaylist.title}
+                  detail={todayPlaylist.detail}
                   onClick={() => setPage("Schedule")}
                 />
               </section>
@@ -2029,16 +2165,18 @@ export default function App() {
                       <div className="schedule-row" key={s.id}>
                         <div className="schedule-time">
                           <b>
-                            {s.start} - {s.end}
+                            {formatClockTime(s.start)} – {formatClockTime(s.end)}
                           </b>
                           <span>
                             {s.date
-                              ? `${s.date}  |  ${(s.repeat || "never").replace(/^./, (x) => x.toUpperCase())}`
-                              : s.days.join("  |  ") || "No days selected"}
+                              ? `${formatCalendarDate(s.date)}  |  ${(s.repeat || "never").replace(/^./, (x) => x.toUpperCase())}`
+                              : s.dates?.length
+                                ? s.dates.map(formatCalendarDate).join("  |  ")
+                                : s.days.join("  |  ") || "No days selected"}
                           </span>
                         </div>
                         <div className="schedule-name">
-                          <b>{s.name}</b>
+                          <b>{formatSpecialHoursName(s.name)}</b>
                           <span>
                             {s.quiet
                               ? "Quiet hours"
@@ -2077,7 +2215,7 @@ export default function App() {
                   </div>
                   <button
                     className="subtle"
-                    onClick={() => setExceptionModal(true)}
+                    onClick={() => setExceptionModal("new")}
                   >
                     <Plus size={17} />
                     Add exception
@@ -2087,13 +2225,16 @@ export default function App() {
                   <div className="schedule-list">
                     {data.exceptions.map((x: any, i: number) => (
                       <div className="schedule-row" key={i}>
-                        <b>{x.date}</b>
+                        <b>{formatCalendarDate(x.date)}</b>
                         <span className="grow">
                           {x.type === "replace"
                             ? `Replace with ${x.playlistName || playlists.find((p: any) => p.id === x.playlistId)?.name || "selected playlist"}`
                             : "Skip scheduled playback"}
                           {x.label ? `  |  ${x.label}` : ""}
                         </span>
+                        <button type="button" className="icon-btn" aria-label="Edit date exception" onClick={() => setExceptionModal(i)}>
+                          <Pencil size={18} />
+                        </button>
                         <button
                           className="icon-btn danger"
                           onClick={() => {
@@ -2432,7 +2573,7 @@ export default function App() {
                       Schedule type
                       <select
                         value={
-                          announcementScheduleForm.date ? "date" : "weekly"
+                          announcementScheduleForm.date !== undefined ? "date" : "weekly"
                         }
                         onChange={(e) => {
                           if (e.target.value === "date") {
@@ -2460,34 +2601,15 @@ export default function App() {
                         <option value="date">Specific date announcement</option>
                       </select>
                     </label>
-                    {announcementScheduleForm.date ? (
+                    {announcementScheduleForm.date !== undefined ? (
                       <div className="two-fields">
-                        <label>
-                          Date
-                          <input
-                            type="date"
-                            value={announcementScheduleForm.date}
-                            onChange={(e) =>
-                              setAnnouncementScheduleForm({
-                                ...announcementScheduleForm,
-                                date: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
-                        <label>
-                          Time
-                          <input
-                            type="time"
-                            value={announcementScheduleForm.time || "10:58"}
-                            onChange={(e) =>
-                              setAnnouncementScheduleForm({
-                                ...announcementScheduleForm,
-                                time: e.target.value,
-                              })
-                            }
-                          />
-                        </label>
+                        <DateField
+                          key={announcementScheduleForm.id}
+                          label="Date"
+                          value={announcementScheduleForm.date}
+                          onChange={(date) => setAnnouncementScheduleForm({ ...announcementScheduleForm, date })}
+                        />
+                        <TimeField label="Time" value={announcementScheduleForm.time || "10:58"} onChange={time => setAnnouncementScheduleForm({ ...announcementScheduleForm, time })} />
                         <label>
                           Repeat
                           <select
@@ -2560,19 +2682,7 @@ export default function App() {
                           ))}
                         </div>
                         <div className="two-fields">
-                          <label>
-                            Start time
-                            <input
-                              type="time"
-                              value={announcementScheduleForm.start}
-                              onChange={(e) =>
-                                setAnnouncementScheduleForm({
-                                  ...announcementScheduleForm,
-                                  start: e.target.value,
-                                })
-                              }
-                            />
-                          </label>
+                          <TimeField label="Start time" value={announcementScheduleForm.start} onChange={start => setAnnouncementScheduleForm({ ...announcementScheduleForm, start })} />
                           <label>
                             First announcement
                             <select
@@ -2610,19 +2720,7 @@ export default function App() {
                           </label>
                         </div>
                         <div className="two-fields">
-                          <label>
-                            End time
-                            <input
-                              type="time"
-                              value={announcementScheduleForm.end}
-                              onChange={(e) =>
-                                setAnnouncementScheduleForm({
-                                  ...announcementScheduleForm,
-                                  end: e.target.value,
-                                })
-                              }
-                            />
-                          </label>
+                          <TimeField label="End time" value={announcementScheduleForm.end} onChange={end => setAnnouncementScheduleForm({ ...announcementScheduleForm, end })} />
                           <label>
                             Second announcement
                             <select
@@ -2677,9 +2775,9 @@ export default function App() {
                     <button
                       className="primary"
                       onClick={() => {
-                        const issue = validateAnnouncementSchedule(
-                          announcementScheduleForm,
-                        );
+                        const issue = announcementScheduleForm.date === ""
+                          ? "Enter a valid announcement date as DD/MM/YYYY."
+                          : validateAnnouncementSchedule(announcementScheduleForm);
                         if (issue) {
                           notify(issue);
                           return;
@@ -2731,7 +2829,7 @@ export default function App() {
                     </button>
                     {announcementScheduleForm.id && (
                       <button
-                        className="subtle"
+                        className="subtle schedule-cancel"
                         onClick={() =>
                           setAnnouncementScheduleForm({
                             id: "",
@@ -2776,8 +2874,8 @@ export default function App() {
                             <b>{s.name}</b>
                             <span>
                               {s.date
-                                ? `${s.date} | ${s.time} | ${s.repeat === "yearly" ? "Yearly" : "One time"} | ${first?.name || "Missing audio"}`
-                                : `${(s.days || []).join(", ")} | ${s.start} - ${first?.name || "Missing first audio"} | ${s.end} - ${second?.name || "Missing second audio"}`}
+                                ? `${formatCalendarDate(s.date)} | ${formatClockTime(s.time)} | ${s.repeat === "yearly" ? "Yearly" : "One time"} | ${first?.name || "Missing audio"}`
+                                : `${(s.days || []).join(", ")} | ${formatClockTime(s.start)} - ${first?.name || "Missing first audio"} | ${formatClockTime(s.end)} - ${second?.name || "Missing second audio"}`}
                             </span>
                           </div>
                           <label className="toggle-label">
@@ -2857,7 +2955,7 @@ export default function App() {
                                 : "Second announcement"}
                           </b>
                           <span>
-                            {event.date} · {event.time} ·{" "}
+                            {formatCalendarDate(event.date)} · {formatClockTime(event.time)} ·{" "}
                             {event.audioName || "Audio unavailable"}
                           </span>
                         </div>
@@ -3117,48 +3215,14 @@ export default function App() {
                       ))}
                     </div>
                     <div className="two-fields">
-                      <label>
-                        Start time
-                        <input
-                          type="time"
-                          value={advertisementScheduleForm.start}
-                          onChange={(e) =>
-                            setAdvertisementScheduleForm({
-                              ...advertisementScheduleForm,
-                              start: e.target.value,
-                            })
-                          }
-                        />
-                      </label>
-                      <label>
-                        End time
-                        <input
-                          type="time"
-                          value={advertisementScheduleForm.end}
-                          onChange={(e) =>
-                            setAdvertisementScheduleForm({
-                              ...advertisementScheduleForm,
-                              end: e.target.value,
-                            })
-                          }
-                        />
-                      </label>
+                      <TimeField label="Start time" value={advertisementScheduleForm.start} onChange={start => setAdvertisementScheduleForm({ ...advertisementScheduleForm, start })} />
+                      <TimeField label="End time" value={advertisementScheduleForm.end} onChange={end => setAdvertisementScheduleForm({ ...advertisementScheduleForm, end })} />
                     </div>
                     {advertisementScheduleForm.type === "weekly" && (
                       <div className="form-field">
                         <label>Playback times</label>
                         <div className="ad-time-entry">
-                          <input
-                            aria-label="New playback time"
-                            type="time"
-                            value={advertisementScheduleForm.timeDraft}
-                            onChange={(e) =>
-                              setAdvertisementScheduleForm({
-                                ...advertisementScheduleForm,
-                                timeDraft: e.target.value,
-                              })
-                            }
-                          />
+                          <TimeField label="New playback time" value={advertisementScheduleForm.timeDraft} hideLabel onChange={timeDraft => setAdvertisementScheduleForm({ ...advertisementScheduleForm, timeDraft })} />
                           <button
                             type="button"
                             className="subtle"
@@ -3184,10 +3248,10 @@ export default function App() {
                           {advertisementScheduleForm.times.map(
                             (time: string) => (
                               <span key={time}>
-                                {time}
+                                {formatClockTime(time)}
                                 <button
                                   type="button"
-                                  aria-label={`Remove ${time}`}
+                                  aria-label={`Remove ${formatClockTime(time)}`}
                                   onClick={() =>
                                     setAdvertisementScheduleForm({
                                       ...advertisementScheduleForm,
@@ -3331,7 +3395,7 @@ export default function App() {
                     </button>
                     {advertisementScheduleForm.id && (
                       <button
-                        className="subtle"
+                        className="subtle schedule-cancel"
                         onClick={() =>
                           setAdvertisementScheduleForm(
                             newAdvertisementScheduleForm(),
@@ -3352,12 +3416,13 @@ export default function App() {
                               (item: any) => item.id === id,
                             )?.name || "Unavailable advertisement",
                         );
+                        const timeRange = `${formatClockTime(schedule.start)} – ${formatClockTime(schedule.end)}`;
                         const description =
                           schedule.type === "weekly"
-                            ? `${(schedule.days || []).join(", ")} · ${(schedule.times || []).join(", ")} · ${schedule.start}-${schedule.end}`
+                            ? `${(schedule.days || []).join(", ")} · ${(schedule.times || []).map(formatClockTime).join(", ")} · ${timeRange}`
                             : schedule.type === "random"
-                              ? `${(schedule.days || []).join(", ")} · ${schedule.start}-${schedule.end} · Random every ${schedule.minIntervalMinutes}-${schedule.maxIntervalMinutes} min`
-                              : `${(schedule.days || []).join(", ")} · ${schedule.start}-${schedule.end} · Every ${schedule.repeatIntervalMinutes} min`;
+                              ? `${(schedule.days || []).join(", ")} · ${timeRange} · Random every ${schedule.minIntervalMinutes}-${schedule.maxIntervalMinutes} min`
+                              : `${(schedule.days || []).join(", ")} · ${timeRange} · Every ${schedule.repeatIntervalMinutes} min`;
                         return (
                           <div className="schedule-row" key={schedule.id}>
                             <div className="schedule-name">
@@ -3454,6 +3519,7 @@ export default function App() {
               {settingsTab === "remote" && (
                 <div id="settings-panel-remote" role="tabpanel" aria-labelledby="settings-tab-remote" className="settings-tab-panel">
                   <LanRemoteSettings />
+                  <ClientAssignments announcementSchedules={data.announcementSchedules} advertisementSchedules={data.advertisementSchedules} />
                   <RemoteControllerDownload />
                 </div>
               )}
@@ -3518,6 +3584,10 @@ export default function App() {
                     <select id="backup-frequency" value={backupStatus?.settings?.frequency || "daily"} disabled={!backupStatus || backupStatus.busy} onChange={async (event) => { try { setBackupStatus(await window.twc.backupUpdateSettings({ frequency: event.target.value })); } catch (error) { notify(String(error).replace(/^Error: /, "")); } }}>
                       <option value="daily">Daily</option><option value="weekly">Weekly</option>
                     </select>
+                    <TimeField label="Daily Backup Time" value={backupStatus?.settings?.dailyTime || "02:00"} commitOnBlur disabled={!backupStatus || backupStatus.busy || backupStatus.settings.frequency !== "daily"} onChange={async time => {
+                      try { setBackupStatus(await window.twc.backupUpdateSettings({ dailyTime: time })); }
+                      catch (error) { notify(String(error).replace(/^Error: /, "")); }
+                    }} />
                     <label htmlFor="backup-retention">Keep recent backups</label>
                     <select id="backup-retention" value={backupStatus?.settings?.retention || 10} disabled={!backupStatus || backupStatus.busy} onChange={async (event) => { try { setBackupStatus(await window.twc.backupUpdateSettings({ retention: Number(event.target.value) })); } catch (error) { notify(String(error).replace(/^Error: /, "")); } }}>
                       {[3, 5, 10, 20, 50].map(count => <option key={count} value={count}>{count} backups</option>)}
@@ -3530,10 +3600,10 @@ export default function App() {
                     </div>
                     {backupStatus?.progress && <><small role="status" aria-live="polite">{backupStatus.progress.message}</small><div className="update-progress" role="progressbar" aria-label="Backup operation progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={backupStatus.progress.percent}><span style={{ width: `${backupStatus.progress.percent}%` }} /></div></>}
                     {backupStatus?.lastError && <small className="updater-error" role="alert">{backupStatus.lastError}</small>}
-                    {backupStatus?.settings?.lastSuccessfulAt && <small>Last successful backup: {new Date(backupStatus.settings.lastSuccessfulAt).toLocaleString()}</small>}
+                    {backupStatus?.settings?.lastSuccessfulAt && <small>Last successful backup: {formatLocalDateTime(backupStatus.settings.lastSuccessfulAt, { seconds: true })}</small>}
                     {restoreBackupPreview && <div className="panel">
                       <h4>Backup selected for restore</h4>
-                      <p>Created {new Date(restoreBackupPreview.createdAt).toLocaleString()} · Version {restoreBackupPreview.appVersion} · {(restoreBackupPreview.totalBytes / (1024 * 1024)).toFixed(1)} MB · {restoreBackupPreview.fileCount} files</p>
+                      <p>Created {formatLocalDateTime(restoreBackupPreview.createdAt, { seconds: true })} · Version {restoreBackupPreview.appVersion} · {(restoreBackupPreview.totalBytes / (1024 * 1024)).toFixed(1)} MB · {restoreBackupPreview.fileCount} files</p>
                       <p>Includes: {restoreBackupPreview.categories.join(", ")}</p>
                       <div className="form-inline">
                         <button className="primary" disabled={backupStatus?.busy} onClick={async () => {
@@ -3548,7 +3618,26 @@ export default function App() {
                   </div>
                   <div className="panel">
                     <h3>Backup History</h3>
-                    {(backupStatus?.settings?.history || []).length ? <div className="schedule-list">{[...backupStatus.settings.history].reverse().map((item: any, index: number) => <div className="schedule-row" key={`${item.file}-${index}`}><div className="schedule-name"><b>{new Date(item.createdAt).toLocaleString()} · {item.status === "complete" ? "Complete" : "Failed"}</b><span>{item.status === "complete" ? `${(item.size / (1024 * 1024)).toFixed(1)} MB · ${item.reasonType || "backup"}` : item.reason || "Backup did not finish"}</span></div></div>)}</div> : <p>No backups have been created yet.</p>}
+                    {backupStatus?.settings?.history?.length ? <div className="schedule-list">
+                      {[...backupStatus.settings.history].reverse().map((item: any, index: number) => {
+                        const created = formatLocalDateTime(item.createdAt, { seconds: true });
+                        const complete = item.status === "complete";
+                        return <div className="schedule-row" key={`${item.file}-${index}`}>
+                          <div className="schedule-name">
+                            <b>{created} · {complete ? "Complete" : "Failed"}</b>
+                            <span>{complete ? `${(item.size / (1024 * 1024)).toFixed(1)} MB · ${item.reasonType || "backup"}` : item.reason || "Backup did not finish"}</span>
+                          </div>
+                          <button className="subtle" aria-label={`Delete backup from ${created}`} disabled={!complete || !item.file || backupStatus.busy} onClick={async () => {
+                            try {
+                              const removed = await window.twc.backupDelete(item.file);
+                              if (removed === null) return;
+                              setRestoreBackupPreview((current: { createdAt: string } | null) => current?.createdAt === item.createdAt ? null : current);
+                              notify(removed ? "Backup deleted." : "Backup file was already missing. Its history entry was removed.");
+                            } catch (error) { notify(`Could not delete backup: ${String(error).replace(/^Error: /, "")}`); }
+                          }}>Delete</button>
+                        </div>;
+                      })}
+                    </div> : <p>No backups have been created yet.</p>}
                     <small>Automatic backups are checked while the application is running, including when it is hidden in the system tray. A backup is also attempted before installing an application update.</small>
                   </div>
                 </div>
@@ -3612,10 +3701,7 @@ export default function App() {
                   <br />
                   <code>http://127.0.0.1:8888/callback</code>
                   <br />
-                  When creating a Spotify app in the Spotify Developer Dashboard,
-                  this Redirect URI is automatically added by default. Make sure
-                  it is listed under Redirect URIs. If missing, add it manually.
-                  Do not modify the URL.
+                  Register this exact URL under Redirect URIs for your app in the Spotify Developer Dashboard.
                 </small>
                 <div className="spotify-connection-layout">
                   <div className="spotify-connection-status">
@@ -3624,21 +3710,31 @@ export default function App() {
                         spotify.connected ? "connected-dot" : "disconnected-dot"
                       }
                     ></span>
-                    <span>
-                      {spotify.connected
-                        ? `Connected as ${spotify.name}`
-                        : spotify.message}
+                    <span role="status">
+                      {spotifyAuthorizationStage === "waiting" ? "Waiting for authorization in your browser."
+                        : spotifyAuthorizationStage ? "Connecting to Spotify…"
+                        : spotify.connected ? spotify.name ? `Connected as ${spotify.name}` : "Connected to Spotify"
+                        : spotify.state === "authentication-required" ? `Token expired. ${spotify.message}`
+                        : spotify.message === "Checking..." ? "Checking Spotify connection…"
+                        : spotify.state === "disconnected" || /Connect Spotify in Settings/i.test(spotify.message) ? "Not connected"
+                        : `Connection error. ${spotify.message}`}
                     </span>
                   </div>
+                  {spotify.connected && spotify.state === "no-playback-device" && <small>{spotify.recoveryMessage}</small>}
+                  {spotifyAuthorizationError && <small className="updater-error" role="alert">
+                    {/canceled|denied/i.test(spotifyAuthorizationError) ? "" : "Authorization failed. "}{spotifyAuthorizationError}
+                  </small>}
                   <div className="spotify-connection-actions">
-                    <button className="primary" disabled={busy} onClick={connect}>
-                      {busy
-                        ? "Waiting for authorization..."
-                        : spotify.connected
-                          ? "Reconnect Spotify"
-                          : "Connect Spotify"}
+                    <button className="primary" disabled={!!spotifyAuthorizationStage} onClick={connect}>
+                      {spotifyAuthorizationStage === "waiting" ? "Waiting for authorization…"
+                        : spotifyAuthorizationStage ? "Connecting…"
+                        : spotifyAuthorizationError ? "Retry authorization"
+                        : spotify.connected ? "Reconnect Spotify" : "Connect Spotify"}
                     </button>
-                    {spotify.connected && (
+                    {spotifyAuthorizationStage === "waiting" && (
+                      <button className="subtle" onClick={() => void window.twc.spotifyCancelConnect().catch(error => notify(String(error)))}>Cancel authorization</button>
+                    )}
+                    {spotify.connected && !spotifyAuthorizationStage && (
                       <button className="subtle" onClick={disconnect}>
                         Disconnect Spotify
                       </button>
@@ -3646,9 +3742,7 @@ export default function App() {
                   </div>
                 </div>
                 <small>
-                  Create a Spotify app and allow the local callback URL shown
-                  during authorization. Required scopes: playlist read, profile,
-                  and playback state/control.
+                  Required scopes: playlist read, profile, and playback state/control.
                 </small>
                 <small className="policy-note">
                   Spotify accounts are for personal, non-commercial use. Spotify
@@ -3822,7 +3916,7 @@ export default function App() {
                 {data.settings.googleLastSync && (
                   <small>
                     Last successful live sync:{" "}
-                    {new Date(data.settings.googleLastSync).toLocaleString()}
+                    {formatLocalDateTime(data.settings.googleLastSync, { seconds: true })}
                   </small>
                 )}
                 {googleError && (
@@ -3851,7 +3945,7 @@ export default function App() {
                                   ? periods
                                       .map(
                                         (x: any) =>
-                                          `${x.start}-${x.end}${x.overnight ? " (overnight)" : ""}`,
+                                          `${formatClockTime(x.start)} – ${formatClockTime(x.end)}${x.overnight ? " (overnight)" : ""}`,
                                       )
                                       .join(", ")
                                   : googleHours.closedDays.includes(day)
@@ -3865,13 +3959,13 @@ export default function App() {
                       {googleHours.special.map((x: any) => (
                         <div className="schedule-row" key={x.date}>
                           <b>
-                            {x.date}
+                            {formatCalendarDate(x.date)}
                             {x.name ? `  |  ${x.name}` : ""}
                           </b>
                           <span>
                             {x.closed
                               ? "Closed  |  holiday exception"
-                              : `${x.start}-${x.end}  |  special hours`}
+                              : `${formatClockTime(x.start)} – ${formatClockTime(x.end)}  |  special hours`}
                           </span>
                         </div>
                       ))}
@@ -3925,10 +4019,10 @@ export default function App() {
                       {googlePreview.previewSchedules.map((schedule: any) => (
                         <div className="schedule-row" key={schedule.id}>
                           <b>
-                            {schedule.dates?.[0] || schedule.days.join(", ")}
+                            {schedule.dates?.[0] ? formatCalendarDate(schedule.dates[0]) : schedule.days.join(", ")}
                           </b>
                           <span>
-                            {schedule.start}-{schedule.end}
+                            {formatClockTime(schedule.start)} – {formatClockTime(schedule.end)}
                             {schedule.dates
                               ? "  |  holiday exception"
                               : "  |  weekly schedule"}
@@ -3957,14 +4051,12 @@ export default function App() {
                             <li key={conflict.id}>
                               <div>
                                 <b>
-                                  {conflict.location} | {conflict.day}
+                                  {conflict.location} | {formatCalendarDate(conflict.day) || conflict.day}
                                 </b>
                                 <span>
-                                  Imported {conflict.candidate.start}-
-                                  {conflict.candidate.end} overlaps "
-                                  {conflict.existing.name}" (
-                                  {conflict.existing.start}-
-                                  {conflict.existing.end})
+                                  Imported {formatClockTime(conflict.candidate.start)} – {formatClockTime(conflict.candidate.end)} overlaps "
+                                  {formatSpecialHoursName(conflict.existing.name)}" (
+                                  {formatClockTime(conflict.existing.start)} – {formatClockTime(conflict.existing.end)})
                                 </span>
                               </div>
                               <div className="google-conflict-actions">
@@ -4009,13 +4101,13 @@ export default function App() {
                     {googlePreview.special.map((x: any) => (
                       <div className="schedule-row" key={x.date}>
                         <b>
-                          {x.date}
-                          {x.schedule?.name ? `  |  ${x.schedule.name}` : ""}
+                          {formatCalendarDate(x.date)}
+                          {x.schedule?.name ? `  |  ${formatSpecialHoursName(x.schedule.name)}` : ""}
                         </b>
                         <span>
                           {x.closed
                             ? "Close imported music for this date"
-                            : `Use ${x.schedule.start}-${x.schedule.end} on this date`}
+                            : `Use ${formatClockTime(x.schedule.start)} – ${formatClockTime(x.schedule.end)} on this date`}
                           {x.duplicate ? "  |  already imported" : ""}
                         </span>
                       </div>
@@ -4072,13 +4164,13 @@ export default function App() {
                       <div>
                         <b>Weekly hours columns</b>
                         <code>day, open_time, close_time, status</code>
-                        <small>Example: Monday, 08:00, 18:00, open</small>
+                        <small>Example: Monday, 8:00 AM, 6:00 PM, open</small>
                       </div>
                       <div>
                         <b>Holiday exception columns</b>
                         <code>date, name, open_time, close_time, status</code>
                         <small>
-                          Example: 2026-12-25, Christmas Day, (empty),
+                          Example: 25/12/2026, Christmas Day, (empty),
                           (empty), closed
                         </small>
                       </div>
@@ -4086,10 +4178,10 @@ export default function App() {
                     <ul>
                       <li>
                         Weekly hours use full weekday names; holiday exceptions
-                        use YYYY-MM-DD dates.
+                        use DD/MM/YYYY dates.
                       </li>
                       <li>
-                        Times use 24-hour HH:mm format. Status must be open or
+                        Enter times with AM or PM. Status must be open or
                         closed.
                       </li>
                       <li>Closed rows can have empty opening and closing times.</li>
@@ -4243,9 +4335,9 @@ export default function App() {
                   <div className="log-list">
                     {data.logs.map((l: any, i: number) => (
                       <div className="log-row" key={i}>
-                        <time>{new Date(l.time).toLocaleString()}</time>
+                        <time dateTime={l.time}>{formatLocalDateTime(l.time, { seconds: true })}</time>
                         <b className={`level ${l.level}`}>{l.level}</b>
-                        <span>{l.message}</span>
+                        <span>{formatLogDateTimes(l.message)}</span>
                       </div>
                     ))}
                   </div>
@@ -4328,17 +4420,20 @@ export default function App() {
           notify={notify}
         />
       )}
-      {exceptionModal && (
+      {exceptionModal !== null && (
         <ExceptionDialog
           playlists={playlists}
-          existing={data.exceptions || []}
-          onCancel={() => setExceptionModal(false)}
+          initial={typeof exceptionModal === "number" ? data.exceptions[exceptionModal] : undefined}
+          existing={(data.exceptions || []).filter((_: any, index: number) => index !== exceptionModal)}
+          onCancel={() => setExceptionModal(null)}
           onSave={(value: any) => {
             persist({
               ...data,
-              exceptions: [...(data.exceptions || []), value],
+              exceptions: typeof exceptionModal === "number"
+                ? data.exceptions.map((item: any, index: number) => index === exceptionModal ? value : item)
+                : [...(data.exceptions || []), value],
             });
-            setExceptionModal(false);
+            setExceptionModal(null);
           }}
           notify={notify}
         />
@@ -4348,15 +4443,16 @@ export default function App() {
 }
 function ExceptionDialog({
   playlists,
+  initial,
   existing,
   onCancel,
   onSave,
   notify,
 }: any) {
-  const [date, setDate] = useState("");
-  const [type, setType] = useState<"skip" | "replace">("skip");
-  const [playlistId, setPlaylistId] = useState("");
-  const [label, setLabel] = useState("");
+  const [date, setDate] = useState(initial?.date ?? "");
+  const [type, setType] = useState<"skip" | "replace">(initial?.type ?? "skip");
+  const [playlistId, setPlaylistId] = useState(initial?.playlistId ?? "");
+  const [label, setLabel] = useState(initial?.label ?? "");
   function submit(e: any) {
     e.preventDefault();
     const parsed = new Date(`${date}T00:00:00`);
@@ -4369,7 +4465,7 @@ function ExceptionDialog({
       notify("Choose a valid exception date.");
       return;
     }
-    if (existing.some((item: any) => item.date === date)) {
+    if (existing.some((item: any) => item.date === date && (!initial || item.scheduleId === initial.scheduleId))) {
       notify("An exception already exists for this date.");
       return;
     }
@@ -4381,6 +4477,8 @@ function ExceptionDialog({
     onSave({
       date,
       type,
+      ...(initial?.scheduleId ? { scheduleId: initial.scheduleId } : {}),
+      ...(initial?.googleSourceId ? { googleSourceId: initial.googleSourceId } : {}),
       ...(type === "replace"
         ? { playlistId, playlistName: playlist.name }
         : {}),
@@ -4402,15 +4500,7 @@ function ExceptionDialog({
             <X />
           </button>
         </div>
-        <label>
-          Date
-          <input
-            type="date"
-            value={date}
-            onChange={(e) => setDate(e.target.value)}
-            required
-          />
-        </label>
+        <DateField label="Date" value={date} onChange={setDate} />
         <label>
           Action
           <select
@@ -4457,20 +4547,6 @@ function ExceptionDialog({
         </div>
       </form>
     </div>
-  );
-}
-function InfoCard({ icon: Icon, label, title, detail, onClick }: any) {
-  return (
-    <button className="info-card" onClick={onClick}>
-      <span className="square-icon">
-        <Icon size={30} />
-      </span>
-      <div>
-        <label>{label}</label>
-        <b>{title}</b>
-        <span>{detail}</span>
-      </div>
-    </button>
   );
 }
 function PageHeading({ title, sub, action }: any) {
@@ -4547,14 +4623,14 @@ function ScheduleDialog({
     },
   );
   const set = (k: string, v: any) => setForm({ ...form, [k]: v });
-  const specificDate = !!form.date;
+  const specificDate = form.date !== undefined;
   function submit(e: any) {
     e.preventDefault();
     if (!form.name.trim()) {
       notify("Enter a schedule name.");
       return;
     }
-    const invalid = validateSchedule(form);
+    const invalid = form.date === "" ? "Enter a valid specific date as DD/MM/YYYY." : validateSchedule(form);
     if (invalid) {
       notify(invalid);
       return;
@@ -4630,15 +4706,7 @@ function ScheduleDialog({
         </label>
         {specificDate ? (
           <div className="two-fields">
-            <label>
-              Specific date
-              <input
-                type="date"
-                value={form.date}
-                onChange={(e) => set("date", e.target.value)}
-                required
-              />
-            </label>
+            <DateField label="Specific date" value={form.date ?? ""} onChange={date => set("date", date)} />
             <label>
               Repeat
               <select
@@ -4676,24 +4744,8 @@ function ScheduleDialog({
           </div>
         )}
         <div className="two-fields">
-          <label>
-            Start time
-            <input
-              type="time"
-              value={form.start}
-              onChange={(e) => set("start", e.target.value)}
-              required
-            />
-          </label>
-          <label>
-            End time
-            <input
-              type="time"
-              value={form.end}
-              onChange={(e) => set("end", e.target.value)}
-              required
-            />
-          </label>
+          <TimeField label="Start time" value={form.start} onChange={time => set("start", time)} />
+          <TimeField label="End time" value={form.end} onChange={time => set("end", time)} />
         </div>
         <label>
           {hasDefaultPlaylist ? "Fallback playlist" : "Playlist"}

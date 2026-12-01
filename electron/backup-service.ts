@@ -13,7 +13,9 @@ const MAX_TOTAL_BYTES = 5 * 1024 * 1024 * 1024;
 const SINGLETONS = ["scheduler-data.json", "scheduler-runs.json", "announcement-runs.json", "quiet-playback-state.json", "spotify-token.bin", "google-business-token.bin", "google-desktop-client.bin"];
 const mediaPath = /^(announcements|advertisements)\/[\w-]{36}\.(mp3|wav)$/;
 const brandingPath = /^branding\/[\w-]{36}(?:-(?:256|128|64|32))?\.(?:png|jpe?g|webp)$/i;
-const configDefaults = (defaultDirectory: string) => ({ enabled: false, frequency: "daily" as "daily" | "weekly", destination: defaultDirectory, retention: 10, lastSuccessfulAt: null as string | null, lastAttemptAt: null as string | null, history: [] as BackupHistoryItem[] });
+const DEFAULT_DAILY_TIME = "02:00";
+const dailyTimePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+const configDefaults = (defaultDirectory: string) => ({ enabled: false, frequency: "daily" as "daily" | "weekly", dailyTime: DEFAULT_DAILY_TIME, lastDailyOccurrence: null as string | null, destination: defaultDirectory, retention: 10, lastSuccessfulAt: null as string | null, lastAttemptAt: null as string | null, history: [] as BackupHistoryItem[] });
 
 export type BackupHistoryItem = { file: string; createdAt: string; appVersion: string; size: number; status: "complete" | "failed"; reason?: string; reasonType?: string };
 export type BackupSettings = ReturnType<typeof configDefaults>;
@@ -71,13 +73,18 @@ export class BackupService {
   private selections = new Map<string, { file: string; preview: BackupPreview; expires: number }>();
   private restoringFile: string | null = null;
   private operationPromise: Promise<unknown> | null = null;
-  private automaticCheckBusy = false;
+  private settingsWrite = Promise.resolve();
   private stopping = false;
   constructor(private deps: Dependencies) { this.settings = configDefaults(deps.defaultDirectory); }
   status(): BackupStatus { return { settings: structuredClone(this.settings), busy: this.busy, progress: this.progress, lastError: this.lastError }; }
   private publish() { this.deps.onStatus?.(this.status()); }
   private setProgress(stage: string, percent: number, message: string) { this.progress = { stage, percent: Math.max(0, Math.min(100, Math.round(percent))), message }; this.publish(); }
-  private async persistSettings() { await writeJsonAtomic(this.deps.configFile, this.settings); }
+  private persistSettings() {
+    const snapshot = structuredClone(this.settings);
+    const write = this.settingsWrite.then(() => writeJsonAtomic(this.deps.configFile, snapshot));
+    this.settingsWrite = write.catch(() => undefined);
+    return write;
+  }
   async initialize() {
     this.stopping = false;
     try {
@@ -86,6 +93,8 @@ export class BackupService {
         this.settings = { ...configDefaults(this.deps.defaultDirectory), ...parsed };
         if (typeof this.settings.enabled !== "boolean") this.settings.enabled = false;
         if (this.settings.frequency !== "daily" && this.settings.frequency !== "weekly") this.settings.frequency = "daily";
+        if (typeof this.settings.dailyTime !== "string" || !dailyTimePattern.test(this.settings.dailyTime)) this.settings.dailyTime = DEFAULT_DAILY_TIME;
+        if (typeof this.settings.lastDailyOccurrence !== "string" || !/^\d{8}$/.test(this.settings.lastDailyOccurrence)) this.settings.lastDailyOccurrence = null;
         if (typeof this.settings.destination !== "string" || !path.isAbsolute(this.settings.destination)) this.settings.destination = this.deps.defaultDirectory;
         if (!Number.isInteger(this.settings.retention) || this.settings.retention < 1 || this.settings.retention > 100) this.settings.retention = 10;
         if (!Array.isArray(this.settings.history)) this.settings.history = [];
@@ -96,16 +105,25 @@ export class BackupService {
     } catch (error: any) { if (error?.code !== "ENOENT") await this.deps.log("warn", `Backup preferences could not be read; default backup settings are active: ${String(error)}`); }
     await this.recoverInterruptedRestores();
     await fs.mkdir(this.deps.defaultDirectory, { recursive: true });
-    this.timer = setInterval(() => { void this.checkAutomaticSchedule(); }, 60_000);
-    this.timer.unref?.();
+    this.scheduleNextCheck();
     void this.checkAutomaticSchedule();
     this.publish();
   }
-  async stop() { this.stopping = true; if (this.timer) clearInterval(this.timer); this.timer = null; if (this.operationPromise) await this.operationPromise.catch(() => undefined); }
-  async updateSettings(patch: Partial<Pick<BackupSettings, "enabled" | "frequency" | "retention">>) {
+  private scheduleNextCheck() {
+    if (this.timer || this.stopping) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      this.scheduleNextCheck();
+      void this.checkAutomaticSchedule();
+    }, 60_000 - (Date.now() % 60_000));
+    this.timer.unref?.();
+  }
+  async stop() { this.stopping = true; if (this.timer) clearTimeout(this.timer); this.timer = null; if (this.operationPromise) await this.operationPromise.catch(() => undefined); await this.settingsWrite; }
+  async updateSettings(patch: Partial<Pick<BackupSettings, "enabled" | "frequency" | "dailyTime" | "retention">>) {
     if (!patch || typeof patch !== "object") throw new Error("Invalid backup settings.");
     if (patch.enabled !== undefined && typeof patch.enabled !== "boolean") throw new Error("Automatic backups must be enabled or disabled.");
     if (patch.frequency !== undefined && patch.frequency !== "daily" && patch.frequency !== "weekly") throw new Error("Choose daily or weekly backups.");
+    if (patch.dailyTime !== undefined && (typeof patch.dailyTime !== "string" || !dailyTimePattern.test(patch.dailyTime))) throw new Error("Choose a valid daily backup time.");
     if (patch.retention !== undefined && (!Number.isInteger(patch.retention) || patch.retention < 1 || patch.retention > 100)) throw new Error("Backup retention must be between 1 and 100.");
     this.settings = { ...this.settings, ...patch };
     await this.persistSettings(); this.publish();
@@ -118,24 +136,42 @@ export class BackupService {
     const stat = await fs.stat(destination);
     if (!stat.isDirectory()) throw new Error("The backup destination is not a folder.");
     await fs.access(destination, fs.constants.W_OK);
+    if (this.stopping || this.busy) throw new Error("Wait for the current backup operation to finish first.");
     this.settings.destination = path.resolve(destination);
     await this.persistSettings(); this.publish(); return this.status();
   }
   async checkAutomaticSchedule(now = Date.now()) {
-    if (this.stopping || !this.settings.enabled || this.busy || this.automaticCheckBusy) return;
-    const interval = this.settings.frequency === "weekly" ? 7 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
-    if (this.settings.lastSuccessfulAt && now - Date.parse(this.settings.lastSuccessfulAt) < interval) return;
-    if (this.settings.lastAttemptAt && now - Date.parse(this.settings.lastAttemptAt) < 60 * 60 * 1000) return;
-    this.automaticCheckBusy = true;
-    try { this.settings.lastAttemptAt = new Date(now).toISOString(); await this.persistSettings(); if (!this.stopping) await this.createBackup("automatic"); }
-    catch (error) { /* Failure is surfaced through status and app logs. */ this.lastError = String(error); this.publish(); }
-    finally { this.automaticCheckBusy = false; }
+    if (this.stopping || !this.settings.enabled || this.busy) return;
+    let occurrence: string | undefined;
+    const lastSuccess = Date.parse(this.settings.lastSuccessfulAt ?? "");
+    if (this.settings.frequency === "daily") {
+      const scheduled = new Date(now);
+      occurrence = formatStamp(scheduled).slice(0, 8);
+      const [hour, minute] = this.settings.dailyTime.split(":").map(Number);
+      scheduled.setHours(hour, minute, 0, 0);
+      if (now < scheduled.getTime() || lastSuccess >= scheduled.getTime() || (this.settings.lastDailyOccurrence ?? "") >= occurrence) return;
+    } else {
+      if (now - lastSuccess < 7 * 24 * 60 * 60 * 1000) return;
+      if (now - Date.parse(this.settings.lastAttemptAt ?? "") < 60 * 60 * 1000) return;
+    }
+    try { await this.runBackup("automatic", {}, { now, occurrence }); }
+    catch { /* Backup failures are surfaced through status and app logs. */ }
   }
   async createBackup(reason = "manual", options: { force?: boolean; destination?: string } = {}) {
+    return this.runBackup(reason, options);
+  }
+  private async runBackup(reason: string, options: { force?: boolean; destination?: string }, scheduled?: { now: number; occurrence?: string }) {
     if (this.stopping) throw new Error("The application is shutting down; backup could not start.");
     if (this.busy) throw new Error("A backup or restore operation is already in progress.");
     this.busy = true; this.lastError = null; this.publish();
-    const work = this.createBackupInternal(reason, options).catch(async error => {
+    const work = (async () => {
+      if (scheduled) {
+        this.settings.lastAttemptAt = new Date(scheduled.now).toISOString();
+        if (scheduled.occurrence) this.settings.lastDailyOccurrence = scheduled.occurrence;
+        await this.persistSettings();
+      }
+      return this.createBackupInternal(reason, options);
+    })().catch(async error => {
       this.lastError = String(error);
       const recorded = this.settings.history.at(-1);
       if (!(recorded?.status === "failed" && recorded.reasonType === reason && recorded.reason === String(error))) {
@@ -243,7 +279,8 @@ export class BackupService {
       await this.persistSettings(); this.lastError = null;
       await this.deps.log("info", `Backup completed (${reason}); ${sources.length} entries, ${totalBytes} bytes, encrypted archive ${filename}.`);
       this.setProgress("complete", 100, "Backup completed.");
-      await this.cleanRetention(); this.publish();
+      if (!this.restoringFile) await this.cleanRetention();
+      this.publish();
       return { ...item, totalBytes, fileCount: sources.length };
     } catch (error) {
       output?.destroy(); await fs.unlink(temporary).catch(() => undefined);
@@ -251,16 +288,52 @@ export class BackupService {
       this.lastError = String(error); await this.deps.log("error", `Backup failed (${reason}): ${String(error)}`); this.publish(); throw error;
     } finally { key.fill(0); }
   }
-  private async cleanRetention() {
+  async deleteBackup(file: string) {
+    if (this.stopping || this.busy) throw new Error("Wait for the current backup operation to finish first.");
+    const item = this.settings.history.find(record => record.status === "complete" && record.file === file);
+    if (!item) throw new Error("This backup is no longer in Backup History.");
+    this.busy = true; this.publish();
+    const work = (async () => {
+      const removed = await this.removeBackupFile(item.file);
+      this.settings.history = this.settings.history.filter(record => record.file !== item.file);
+      for (const [token, selection] of this.selections) {
+        if (selection.file === item.file) this.selections.delete(token);
+      }
+      try { await this.persistSettings(); }
+      catch { throw new Error("The backup file is gone, but Backup History could not be saved."); }
+      return removed;
+    })().finally(() => { this.busy = false; this.operationPromise = null; this.publish(); });
+    this.operationPromise = work;
+    return work;
+  }
+  private async removeBackupFile(file: string) {
+    const directory = path.resolve(this.settings.destination);
+    if (path.dirname(file) !== directory || !/^TWC-Scheduler-backup-\d{8}-\d{6}-[\da-f-]{36}\.twcbak$/.test(path.basename(file))) {
+      throw new Error("Only backup files in the configured backup folder can be deleted.");
+    }
+    try {
+      const target = path.join(await fs.realpath(directory), path.basename(file));
+      if (!(await fs.lstat(target)).isFile()) throw new Error("The selected backup is not a regular file.");
+      await fs.unlink(target);
+      return true;
+    } catch (error: any) {
+      if (error?.code === "ENOENT") return false;
+      throw error;
+    }
+  }
+  private async cleanRetention(protectedFile = this.restoringFile) {
     const complete = this.settings.history.filter(item => item.status === "complete" && path.dirname(item.file) === path.resolve(this.settings.destination)).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
     if (complete.length <= this.settings.retention) return;
     const keep = complete.slice(0, this.settings.retention);
     try { for (const item of keep) await this.verifyArchive(item.file); }
     catch (error) { await this.deps.log("warn", `Backup retention cleanup skipped because a newer backup failed integrity verification: ${String(error)}`); return; }
     for (const item of complete.slice(this.settings.retention)) {
-      if (item.file === this.restoringFile || item.file === keep[0]?.file) continue;
-      try { await fs.unlink(item.file); this.settings.history = this.settings.history.filter(record => record.file !== item.file); await this.deps.log("info", `Removed old verified backup ${path.basename(item.file)} during retention cleanup.`); }
-      catch (error: any) { if (error?.code !== "ENOENT") await this.deps.log("warn", `Could not remove expired backup ${path.basename(item.file)}: ${String(error)}`); }
+      if (item.file === protectedFile || item.file === keep[0]?.file) continue;
+      try {
+        const removed = await this.removeBackupFile(item.file);
+        this.settings.history = this.settings.history.filter(record => record.file !== item.file);
+        if (removed) await this.deps.log("info", `Removed old verified backup ${path.basename(item.file)} during retention cleanup.`);
+      } catch (error) { await this.deps.log("warn", `Could not remove expired backup ${path.basename(item.file)}: ${String(error)}`); }
     }
     await this.persistSettings();
   }
@@ -340,6 +413,7 @@ export class BackupService {
   async selectRestoreFile(dialogSelect: () => Promise<string | null>): Promise<BackupPreview | null> {
     if (this.stopping || this.busy) throw new Error("Wait for the current backup operation to finish first.");
     const selected = await dialogSelect(); if (!selected) return null;
+    if (this.stopping || this.busy) throw new Error("Wait for the current backup operation to finish first.");
     this.busy = true; this.setProgress("validating", 1, "Validating selected backup…");
     try {
       const result = await this.verifyContents(selected);
@@ -350,14 +424,20 @@ export class BackupService {
     } catch (error) { await this.deps.log("error", `Backup validation failed: ${String(error)}`); throw error; }
     finally { this.busy = false; this.progress = null; this.publish(); }
   }
-  async restore(token: string) {
+  async restore(token: string, prepare?: () => Promise<unknown>) {
     if (this.stopping) throw new Error("The application is shutting down; restore could not start.");
     if (this.busy) throw new Error("A backup or restore operation is already in progress.");
     if (typeof token !== "string" || !/^[\w-]{36}$/.test(token)) throw new Error("Select a valid backup first.");
     const selection = this.selections.get(token); this.selections.delete(token);
     if (!selection || selection.expires < Date.now()) throw new Error("The backup selection expired. Select it again.");
     this.busy = true; this.lastError = null; this.restoringFile = selection.file; this.publish();
-    const work = this.restoreInternal(selection.file).finally(() => { this.restoringFile = null; this.busy = false; this.progress = null; this.operationPromise = null; this.publish(); });
+    const work = (async () => {
+      await prepare?.();
+      const result = await this.restoreInternal(selection.file);
+      this.restoringFile = null;
+      await this.cleanRetention(selection.file).catch(error => this.deps.log("warn", `Backup retention cleanup failed: ${String(error)}`));
+      return result;
+    })().finally(() => { this.restoringFile = null; this.busy = false; this.progress = null; this.operationPromise = null; this.publish(); });
     this.operationPromise = work; return work;
   }
   private async restoreInternal(archive: string) {

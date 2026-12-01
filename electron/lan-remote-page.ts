@@ -1,18 +1,23 @@
-import { Pause, Play, SkipBack, SkipForward, Volume2 } from "lucide-react";
-import { createElement } from "react";
+import { CalendarDays, ListMusic, Monitor, Music2, Pause, Play, Settings, SkipBack, SkipForward, Volume2 } from "lucide-react";
+import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-const icon = (body: string) =>
-  `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+import { DashboardPlaylistCard, DashboardStatusUnit } from "./dashboard-cards";
+
 const play = renderToStaticMarkup(createElement(Play, { fill: "currentColor", "aria-hidden": true }));
 const pause = renderToStaticMarkup(createElement(Pause, { fill: "currentColor", "aria-hidden": true }));
 const previous = renderToStaticMarkup(createElement(SkipBack, { "aria-hidden": true }));
 const next = renderToStaticMarkup(createElement(SkipForward, { "aria-hidden": true }));
 const volume = renderToStaticMarkup(createElement(Volume2, { size: 20, "aria-hidden": true }));
-const monitor = icon('<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/>');
-const calendar = icon('<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18M8 15h2M14 15h2"/>');
-const music = icon('<path d="M9 18V5l12-2v13"/><ellipse cx="6" cy="18" rx="3" ry="2"/><ellipse cx="18" cy="16" rx="3" ry="2"/>');
-const list = icon('<path d="M3 6h12M3 12h12M3 18h7M20 6v12"/><circle cx="17" cy="18" r="3"/>');
+const settings = renderToStaticMarkup(createElement(Settings, { size: 20, "aria-hidden": true }));
+const slot = (tag: string, id: string) => createElement(tag, { id, key: id });
+const statusUnit = (label: string, icon: typeof Play, iconClass: string, children: ReactNode[], size?: number, fill?: string) =>
+  renderToStaticMarkup(createElement(DashboardStatusUnit, { label, icon, iconClass, children, size, fill }));
+const playlistCard = (icon: typeof Music2, label: string, titleId: string, detail: string, detailId?: string, action?: ReactNode) =>
+  renderToStaticMarkup(createElement(DashboardPlaylistCard, { icon, label, title: "", titleId, detail, detailId, action }));
+const changePlaylistButton = createElement("button", {
+  type: "button", id: "change-playlist", className: "icon-btn", title: "Change Playlist", "aria-label": "Change Playlist", hidden: true, disabled: true,
+}, createElement(ListMusic, { size: 20, "aria-hidden": true }));
 
 export const remotePage = `<!doctype html>
 <html lang="en">
@@ -25,53 +30,46 @@ export const remotePage = `<!doctype html>
   <script src="/remote.js" defer></script>
 </head>
 <body class="remote-body">
-  <main class="remote-content">
-    <header class="welcome remote-welcome">
+  <main class="content remote-content">
+    <header class="welcome remote-welcome" id="remote-header">
       <div class="remote-brand">
         <img id="brand-logo" class="brand-image" src="/branding/twc-stafford-logo.png" alt="TWC Stafford">
-        <h1 id="brand-name" hidden>TWC Stafford</h1>
-        <p>TWC Spotify Client</p>
+        <div class="remote-brand-text">
+          <h1 id="brand-name" hidden>TWC Stafford</h1>
+          <p>TWC Spotify Client</p>
+        </div>
       </div>
       <div class="connection remote-connection" id="connection-card">
         <i class="remote-connection-dot" aria-hidden="true"></i>
         <div><b id="connection" role="status">Disconnected</b><span>LAN remote</span></div>
-        <img class="spotify-mark" src="/spotify.png" alt="" width="40" height="40">
+        <img class="spotify-mark" id="header-spotify-mark" src="/spotify.png" alt="" width="40" height="40">
+        <button type="button" id="connection-settings" class="icon-btn" aria-label="Connection settings" title="Connection settings" hidden>${settings}</button>
       </div>
     </header>
     <form id="pair" class="panel remote-pair">
-      <label for="code">Access code from PC 1 Settings</label>
+      <label for="code">Access code from Admin Settings</label>
       <input id="code" type="password" autocomplete="off" required maxlength="43">
       <button class="primary" type="submit">Connect</button>
     </form>
     <div id="player" hidden>
       <div id="dashboard" hidden>
-        <div class="status-card">
-          <section aria-labelledby="current-heading" class="status-unit">
-            <h2 id="current-heading">Current Status</h2>
-            <div class="status-line"><div class="round-icon">${play}</div><div>
-              <b id="playback"></b>
-              <span id="track"></span>
-              <span id="spotify"></span>
-              <span id="scheduler"></span>
-              <span id="announcement" hidden>Announcement Playing</span>
-              <span id="advertisement" hidden>Advertisement Playing</span>
-            </div></div>
-          </section>
-          <section aria-labelledby="device-heading" class="status-unit">
-            <h2 id="device-heading">Playback Device</h2>
-            <div class="status-line"><div class="square-icon">${monitor}</div><div>
-              <b id="device"></b>
-              <span id="device-status"></span>
-            </div></div>
-          </section>
-          <section aria-labelledby="schedule-heading" class="status-unit">
-            <h2 id="schedule-heading">Next Schedule Action</h2>
-            <div class="status-line"><div class="square-icon blue-icon">${calendar}</div><div>
-              <b id="schedule-action"></b>
-              <span id="schedule-time"></span>
-            </div></div>
-          </section>
-        </div>
+        <section class="status-card">
+          ${statusUnit("CURRENT STATUS", Play, "round-icon", [slot("b", "playback"), slot("span", "track")], undefined, "currentColor")}
+          ${statusUnit("PLAYBACK DEVICE", Monitor, "square-icon", [
+            slot("b", "device"),
+            createElement("div", { className: "spotify-container", key: "process" },
+              createElement("span", { className: "spotify-process-status" },
+                createElement("i", { id: "spotify-process-dot", "aria-hidden": true, hidden: true }),
+                slot("span", "device-status"),
+              ),
+              createElement("button", { id: "open-local-spotify", className: "spotify-open-button", type: "button", hidden: true }, "Open Spotify"),
+            ),
+            createElement("span", { id: "local-spotify-playback", hidden: true }),
+            createElement("span", { id: "local-spotify-error", className: "spotify-open-error", role: "status", hidden: true }),
+          ], 29)}
+          ${statusUnit("NEXT SCHEDULED ACTION", CalendarDays, "square-icon blue-icon", [slot("b", "schedule-action"), slot("span", "schedule-time"),
+            createElement("span", { id: "schedule-details", key: "details", hidden: true })], 28)}
+        </section>
         <section class="playback-controls remote-playback" aria-label="Spotify playback controls">
           <div class="playback-buttons">
             <button type="button" id="remote-previous" class="icon-btn" aria-label="Previous track (unavailable on remote)" title="Previous track is unavailable in TWC Spotify Client" disabled>${previous}</button>
@@ -86,57 +84,77 @@ export const remotePage = `<!doctype html>
             <input id="spotify-volume" aria-label="Spotify volume" aria-describedby="playback-lock" type="range" min="0" max="100" value="0" disabled>
             <b id="spotify-volume-value">-%</b>
           </div>
-          <p class="playback-note" id="playback-lock" role="status" hidden></p>
+          <span class="playback-note" id="playback-lock" role="status" hidden></span>
+          <span class="playback-note" id="playback-summary"></span>
+          <span class="playback-note" id="current-playlist" hidden></span>
+          <span class="playback-note" id="playlist-feedback" role="status"></span>
         </section>
-        <div class="playlist-row">
-          <section aria-labelledby="default-heading" class="info-card">
-            <div class="square-icon">${music}</div>
-            <div><h2 id="default-heading">Default Playlist</h2><b id="default-playlist"></b></div>
-          </section>
-          <section aria-labelledby="today-heading" class="info-card">
-            <div class="square-icon">${list}</div>
-            <div><h2 id="today-heading">Today's Playlist</h2><b id="today-playlist"></b></div>
-          </section>
-        </div>
+        <section class="playlist-row">
+          ${playlistCard(Music2, "DEFAULT PLAYLIST", "default-playlist", "", "default-playlist-detail", changePlaylistButton)}
+          ${playlistCard(ListMusic, "TODAY'S PLAYLIST / EXCEPTION", "today-playlist", "No exception set", "today-playlist-detail")}
+        </section>
       </div>
       <button type="button" class="outline subtle remote-disconnect" id="disconnect">Disconnect</button>
     </div>
     <p class="remote-message" id="message" role="status"></p>
+    <dialog id="playlist-dialog" class="dialog remote-playlist-dialog" aria-labelledby="playlist-dialog-title">
+      <form id="playlist-form">
+        <h2 id="playlist-dialog-title">Change Playlist</h2>
+        <label for="playlist-choice">Spotify playlist</label>
+        <select id="playlist-choice" required></select>
+        <div class="remote-playlist-actions">
+          <button type="submit" id="playlist-confirm" class="primary" disabled>Confirm &amp; Play</button>
+          <button type="button" id="playlist-cancel" class="subtle">Cancel</button>
+        </div>
+        <p id="playlist-confirmation" aria-live="polite"></p>
+        <p id="playlist-unavailable" role="status"></p>
+      </form>
+    </dialog>
   </main>
 </body>
 </html>`;
 
 export const remoteStyles = `
+@import url("/client-modal.css");
 .remote-body { height: auto; min-height: 100vh; overflow: auto; background: radial-gradient(ellipse at 53% 3%, #fff, #fbfcfe 50%, #f6f8fc); }
 .remote-body [hidden] { display: none !important; }
-.remote-content { max-width: 1260px; margin-inline: auto; padding: clamp(16px, 4vw, 40px); }
+.remote-content { min-width: 0; }
+#device-status { margin: 0; font: inherit; color: inherit; }
 .remote-welcome { min-height: 0; align-items: center; margin-bottom: clamp(18px, 4vw, 32px); }
 .remote-brand, .remote-brand h1 { min-width: 0; overflow-wrap: anywhere; }
 .remote-brand .brand-image { width: min(100%, 180px); max-height: 60px; margin-bottom: 8px; }
+.remote-welcome[data-desktop="true"] { align-items: flex-start; }
+.remote-welcome[data-desktop="true"] .remote-brand { display: flex; align-items: center; gap: 16px; }
+.remote-welcome[data-desktop="true"] .brand-image { flex: 0 1 180px; min-width: 0; margin-bottom: 0; }
+.remote-brand-text { min-width: 0; }
 .remote-brand h1 { font-size: clamp(27px, 4.5vw, 44px); }
 .remote-brand p { font-size: clamp(16px, 2vw, 20px); color: #52647f; }
 .remote-connection { margin-top: 0; min-height: 72px; }
+.remote-welcome[data-desktop="true"] .remote-connection { flex: 0 0 auto; width: min(320px, 46%); gap: 10px; }
+.remote-welcome[data-desktop="true"] .spotify-mark { flex: 0 0 40px; }
 .remote-connection > div span { color: #52647f; }
 .remote-connection-dot { flex: 0 0 12px; height: 12px; border-radius: 50%; background: #dc4c4c; }
 .remote-connection[data-online="true"] .remote-connection-dot { background: #22a06b; }
+#connection-settings { flex: 0 0 40px; width: 40px; height: 40px; }
 .remote-pair { display: grid; gap: 10px; max-width: 420px; }
 .remote-pair label { font-size: 14px; font-weight: 600; }
 .remote-pair input { width: 100%; min-width: 0; min-height: 44px; padding: 8px 12px; border: 1px solid #8190a8; border-radius: 9px; background: #fff; }
 .remote-pair button, .remote-disconnect { justify-self: start; min-height: 44px; }
-.status-unit h2, .info-card h2 { margin: 0; color: #52647f; font-size: 12px; font-weight: 600; letter-spacing: .55px; text-transform: uppercase; overflow-wrap: anywhere; }
 .status-line > .round-icon, .status-line > .square-icon { flex: 0 0 auto; }
-.status-line div span { color: #52647f; font-size: 13px; }
-.remote-playback { grid-template-columns: auto minmax(220px, 1fr); }
 .remote-playback .icon-btn:disabled:hover { color: #7789a4; background: transparent; }
-.remote-playback .playback-note { margin: 0; color: #9c3c2a; overflow-wrap: anywhere; }
 .remote-disconnect { margin-top: 18px; }
 .remote-content :focus-visible { outline: 3px solid #251d51; outline-offset: 3px; }
-#announcement, #advertisement { color: #9c3c2a; font-weight: 600; }
 .remote-message { color: #9c3c2a; overflow-wrap: anywhere; font-size: 14px; }
 .remote-message:empty { display: none; }
+.remote-content .info-card:has(> #change-playlist:not([hidden])) { grid-template-columns: 52px minmax(0, 1fr) auto; }
+#change-playlist { align-self: center; width: 42px; height: 42px; }
+.remote-playlist-actions { display: flex; justify-content: flex-start; gap: 8px; }
+.remote-playlist-dialog h2, .remote-playlist-dialog p { margin: 0; overflow-wrap: anywhere; }
+.remote-playlist-dialog p:empty, #playlist-feedback:empty { display: none; }
+#playlist-feedback[data-error="true"] { color: #9c3c2a; }
 @media (max-width: 700px) {
   .remote-welcome { align-items: stretch; }
-  .remote-playback { padding: 12px; grid-template-columns: minmax(0, 1fr); }
+  .remote-welcome[data-desktop="true"] .remote-connection { align-self: flex-end; width: min(100%, 320px); }
 }
 `;
 
@@ -146,6 +164,18 @@ const playToggle = element("remote-play-toggle");
 const nextTrack = element("remote-next");
 const slider = element("spotify-volume");
 const desktop = globalThis.location?.pathname === "/controller";
+const spotifyBridge = desktop ? globalThis.localSpotify : undefined;
+const settingsBridge = desktop ? globalThis.clientSettings : undefined;
+const connectionSettings = element("connection-settings");
+element("remote-header").dataset.desktop = String(desktop);
+connectionSettings.hidden = !desktop;
+const changePlaylist = element("change-playlist");
+const playlistDialog = element("playlist-dialog");
+const playlistChoice = element("playlist-choice");
+const playlistFeedback = element("playlist-feedback");
+let localDevice;
+let readingLocalSpotify = false;
+let openingLocalSpotify = false;
 let code = "";
 let status = null;
 let online = false;
@@ -181,6 +211,37 @@ function updateLogo() {
   }).catch(() => {});
 }
 
+function drawDevice() {
+  element("device").textContent = desktop ? localDevice?.computerName || "This computer"
+    : status?.deviceActive ? status.device : "No active Spotify device";
+  const running = desktop ? localDevice?.running : status?.spotifyRunning;
+  const processDot = element("spotify-process-dot");
+  processDot.hidden = typeof running !== "boolean";
+  processDot.className = "spotify-status-dot " + (running ? "is-open" : "is-closed");
+  element("device-status").textContent = typeof running === "boolean"
+    ? "Spotify is " + (running ? "Open" : "Closed") : "Local Spotify status unavailable.";
+  const playback = element("local-spotify-playback");
+  playback.hidden = !desktop;
+  playback.textContent = "Local playback: " + (localDevice?.playback || "Unknown");
+  const open = element("open-local-spotify");
+  open.hidden = !spotifyBridge || running !== false;
+  open.disabled = openingLocalSpotify || !!status?.blocked;
+  open.textContent = openingLocalSpotify ? "Opening..." : "Open Spotify";
+}
+
+async function refreshLocalSpotify() {
+  if (!spotifyBridge || readingLocalSpotify) return;
+  readingLocalSpotify = true;
+  try {
+    localDevice = await spotifyBridge.status();
+  } catch {
+    localDevice = { computerName: localDevice?.computerName, running: null, playback: "Unknown" };
+  } finally {
+    readingLocalSpotify = false;
+    drawDevice();
+  }
+}
+
 function draw() {
   element("pair").hidden = desktop || !!code;
   element("player").hidden = !desktop && !code;
@@ -189,33 +250,32 @@ function draw() {
   element("connection").textContent = online ? "Online" : "Disconnected";
   element("connection-card").dataset.online = String(online);
   element("brand-name").textContent = status?.brandName || "TWC Stafford";
-  element("brand-name").hidden = !status;
+  element("brand-name").hidden = !desktop && !status;
   updateLogo();
-  element("track").textContent = status?.track || "No track information";
-  element("device").textContent = status?.device || "No Spotify device available";
-  element("device-status").textContent = status?.deviceActive
-    ? (status.available ? "Active" : "Active. Controls unavailable.")
-    : status?.available ? "Available, inactive" : "Unavailable";
+  const spotifyConnected = status && !["disconnected", "authentication-required"].includes(status.spotify);
+  const deviceReady = status?.available && status.device;
+  const waitingForDevice = spotifyConnected
+    ? "Waiting for an available Spotify playback device" : "Connect Spotify to control playback";
   element("playback").textContent = status?.playing ? "Playing"
-    : status?.deviceActive ? "Paused" : status?.available ? "Ready" : "Playback unavailable";
-  element("spotify").textContent = ({
-    connected: "Spotify connected",
-    disconnected: "Spotify disconnected",
-    reconnecting: "Spotify reconnecting",
-    "authentication-required": "Spotify connection needs authorization",
-    "no-playback-device": "Spotify connected. No controllable device.",
-    "playback-error": "Spotify connection temporarily unavailable",
-  })[status?.spotify] || "";
-  element("scheduler").textContent = status?.quiet ? "Quiet Hours active" : status?.schedulerEnabled ? "Scheduler enabled" : "Spotify scheduler disabled";
-  element("announcement").hidden = !status?.announcement;
-  element("advertisement").hidden = !status?.advertisement;
-  const next = status?.nextAction;
-  element("schedule-action").textContent = next
-    ? [next.description, next.name].filter(Boolean).join(" · ") : "No upcoming scheduled action";
-  element("schedule-time").textContent = next
-    ? new Date(next.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short", timeZone: status.timeZone }) + " (" + status.timeZone + ")" : "";
-  element("default-playlist").textContent = status?.defaultPlaylist || "No default playlist configured";
-  element("today-playlist").textContent = status?.todayPlaylists?.join(", ") || "No playlist scheduled today";
+    : status?.deviceActive ? "Paused" : deviceReady ? "Ready" : spotifyConnected ? "Unavailable" : "Disconnected";
+  element("track").textContent = status?.track || (deviceReady ? "Ready on " + status.device : waitingForDevice);
+  drawDevice();
+  const actions = status?.upcomingActions;
+  const action = actions ? actions[0] : status?.nextAction;
+  element("schedule-action").textContent = action?.title ||
+    (status?.schedulerEnabled === false ? "Scheduler disabled" : "No upcoming scheduled action");
+  element("schedule-time").textContent = action?.description ||
+    (actions && status.schedulerEnabled !== false ? "No upcoming Spotify actions or assigned audio" : "");
+  const details = element("schedule-details");
+  details.textContent = actions && action ? [action.recurrence, status.timeZone].filter(Boolean).join("  |  ") : "";
+  details.hidden = !details.textContent;
+  element("default-playlist").textContent = status?.defaultPlaylist || "No playlist selected";
+  element("default-playlist-detail").textContent = status?.defaultPlaylist ? (status.defaultPlaylistTracks ?? 0) + " tracks" : "Choose in Settings";
+  element("today-playlist").textContent = status?.todayPlaylist?.title || "No playlist assigned";
+  element("today-playlist-detail").textContent = status?.todayPlaylist?.detail || "";
+  element("playback-summary").textContent = deviceReady
+    ? status.deviceActive ? "Playback " + (status.playing ? "playing" : "paused") + "  |  " + status.device : "Ready to play on " + status.device
+    : waitingForDevice;
   const lock = element("playback-lock");
   lock.hidden = !status?.blocked;
   lock.textContent = status?.blocked || "";
@@ -231,16 +291,38 @@ function draw() {
   element("remote-pause-icon").hidden = !playing;
   playToggle.disabled = busy || !status?.available || !!status.blocked;
   nextTrack.disabled = playToggle.disabled || !playing;
+  const currentPlaylist = element("current-playlist");
+  currentPlaylist.hidden = !desktop || !status?.currentPlaylist;
+  currentPlaylist.textContent = status?.currentPlaylist ? "Current playlist: " + status.currentPlaylist : "";
+  changePlaylist.hidden = !desktop;
+  changePlaylist.disabled = busy || !online || !status?.playlists?.length || !!status.blocked;
+  if (playlistDialog.open) drawPlaylistConfirmation();
 }
 
-async function request(action, volume) {
+function drawPlaylistConfirmation() {
+  const selected = status?.playlists?.find(item => item.id === playlistChoice.value);
+  element("playlist-confirmation").textContent = selected ? "Play “" + selected.name + "” on the active Spotify device?" : "";
+  const unavailable = !online ? "Connection to the Scheduler is unavailable."
+    : status?.blocked || (!status?.available || !status.deviceActive ? "Activate a controllable Spotify playback device to continue." : "");
+  element("playlist-unavailable").textContent = unavailable;
+  element("playlist-confirm").disabled = busy || !selected || !!unavailable;
+  return selected;
+}
+
+function playlistMessage(message, error) {
+  playlistFeedback.textContent = message;
+  playlistFeedback.dataset.error = String(error);
+}
+
+async function request(action, value) {
   if ((!desktop && !code) || busy) return;
   const version = generation;
   busy = true;
   commandBusy = action !== "getStatus";
   draw();
   try {
-    const response = await fetch("/api/playback." + action + (action === "volume" ? "?percent=" + volume : ""), {
+    const query = action === "volume" ? "?percent=" + value : action === "playlist" ? "?id=" + encodeURIComponent(value.id) : "";
+    const response = await fetch("/api/playback." + action + query, {
       method: action === "getStatus" ? "GET" : "POST",
       headers: desktop ? {} : { Authorization: "Bearer " + code },
       cache: "no-store",
@@ -252,21 +334,26 @@ async function request(action, volume) {
       code = "";
       status = null;
       online = false;
-    } else if (response.ok || response.status === 409) {
+    } else if (response.ok || (response.status === 409 && data.status)) {
       status = data.status;
       online = true;
-    } else if (response.status === 502) {
+    } else if (response.status === 502 && action !== "playlist") {
       status = null;
       online = true;
     } else if (action === "getStatus") {
       status = null;
     }
-    element("message").textContent = data.error === status?.blocked ? "" : data.error || "";
+    if (action === "playlist") {
+      playlistMessage(response.ok ? "Now playing “" + value.name + "”." : data.error || "Playlist playback could not be confirmed.", !response.ok);
+    } else {
+      element("message").textContent = data.error === status?.blocked ? "" : data.error || "";
+    }
   } catch {
     if (version !== generation) return;
     status = null;
     online = false;
-    element("message").textContent = "Connection to PC 1 is unavailable. Retrying.";
+    element("message").textContent = "Connection to Admin is unavailable. Retrying.";
+    if (action === "playlist") playlistMessage("The Scheduler connection was lost before playback could be confirmed.", true);
   } finally {
     if (version === generation) {
       busy = false;
@@ -300,6 +387,25 @@ element("disconnect").addEventListener("click", () => {
 });
 playToggle.addEventListener("click", () => void request(status?.playing ? "pause" : "play"));
 nextTrack.addEventListener("click", () => void request("next"));
+changePlaylist.addEventListener("click", () => {
+  if (changePlaylist.disabled || !desktop) return;
+  playlistChoice.replaceChildren(new Option("Select a playlist", ""));
+  for (const item of status.playlists) playlistChoice.add(new Option(item.name, item.id));
+  playlistMessage("", false);
+  playlistDialog.showModal();
+  drawPlaylistConfirmation();
+});
+playlistChoice.addEventListener("change", drawPlaylistConfirmation);
+element("playlist-cancel").addEventListener("click", () => playlistDialog.close());
+element("playlist-form").addEventListener("submit", event => {
+  event.preventDefault();
+  if (!desktop || !playlistDialog.open) return;
+  const selected = drawPlaylistConfirmation();
+  if (element("playlist-confirm").disabled) return;
+  playlistDialog.close();
+  playlistMessage("Starting playlist on Spotify…", false);
+  void request("playlist", selected);
+});
 slider.addEventListener("input", () => { volumeDraft = Number(slider.value); });
 function commitVolume() {
   if (volumeDraft === null || slider.disabled) return;
@@ -316,6 +422,37 @@ for (const event of ["pointercancel", "blur"]) {
 }
 setInterval(() => void request("getStatus"), 5000);
 draw();
+if (spotifyBridge) {
+  element("open-local-spotify").addEventListener("click", async () => {
+    if (openingLocalSpotify || localDevice?.running !== false) return;
+    openingLocalSpotify = true;
+    const error = element("local-spotify-error");
+    error.hidden = true;
+    drawDevice();
+    try { await spotifyBridge.open(); }
+    catch {
+      error.textContent = "Could not open Spotify.";
+      error.hidden = false;
+    } finally {
+      openingLocalSpotify = false;
+      drawDevice();
+      void refreshLocalSpotify();
+    }
+  });
+  setInterval(refreshLocalSpotify, 5000);
+  void refreshLocalSpotify();
+}
+if (desktop) {
+  connectionSettings.addEventListener("click", () => {
+    if (typeof settingsBridge?.open === "function") {
+      void settingsBridge.open().catch(() => {
+        element("message").textContent = "Could not open connection settings.";
+      });
+    } else {
+      globalThis.open("/controller/connection-settings", "_blank");
+    }
+  });
+}
 if (desktop) void request("getStatus");
 `;
 
