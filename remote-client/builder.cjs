@@ -1,5 +1,6 @@
 const path = require("node:path");
-const { version: electronVersion } = require("electron/package.json");
+const electronPackage = require.resolve("electron/package.json");
+const { version: electronVersion } = require(electronPackage);
 const { productName, version } = require("./package.json");
 const { channel, releaseBase } = require("./client-updater.cjs");
 
@@ -8,7 +9,7 @@ module.exports = {
   productName,
   electronVersion,
   ...(process.platform === "win32" && process.arch === "x64"
-    ? { electronDist: path.resolve(__dirname, "../node_modules/electron/dist") }
+    ? { electronDist: path.join(path.dirname(electronPackage), "dist") }
     : {}),
   directories: { app: "remote-client", output: "release-remote" },
   extraResources: [

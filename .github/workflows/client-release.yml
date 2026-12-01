@@ -35,7 +35,27 @@ jobs:
             throw 'The Client tag must match the stable version in remote-client/package.json.'
           }
 
-      - run: npm ci
+      - name: Install locked dependencies
+        run: npm ci --include=dev --ignore-scripts=false
+
+      # Electron exposes a separate installer for its runtime binary.
+      - name: Install and verify the locked Electron runtime
+        run: |
+          $version = node -p "require('./package-lock.json').packages['node_modules/electron'].version"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read the locked Electron version.' }
+          node node_modules/electron/install.js
+          if ($LASTEXITCODE -ne 0) { throw "Electron $version runtime installation failed. See the installer output above." }
+          $dist = 'node_modules/electron/dist'
+          if (!(Test-Path -LiteralPath $dist -PathType Container) -or
+              !(Test-Path -LiteralPath "$dist/electron.exe" -PathType Leaf) -or
+              !(Test-Path -LiteralPath "$dist/version" -PathType Leaf)) {
+            throw "Electron $version runtime is incomplete in $dist. Expected electron.exe and a version file."
+          }
+          $installedVersion = (Get-Content -LiteralPath "$dist/version" -Raw).Trim() -creplace '^v', ''
+          if ($installedVersion -cne $version) {
+            throw "Expected Electron $version in $dist but found $installedVersion."
+          }
+          Write-Host "Verified Electron $installedVersion in $dist."
 
       - name: Build independent Client installer and metadata
         run: npm run package:remote:win
