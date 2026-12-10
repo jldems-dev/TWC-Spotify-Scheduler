@@ -1,4 +1,5 @@
-﻿import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ReleaseNotes } from "./ReleaseNotes";
 import {
   Music2,
   House,
@@ -35,6 +36,7 @@ import {
   dashboardNextAction,
 } from "./schedule.mjs";
 import { DashboardPlaylistCard, DashboardStatusUnit } from "../electron/dashboard-cards";
+import { playbackLabel } from "../electron/playback-display";
 import { DateField } from "./DateField";
 import { TimeField } from "./TimeField";
 import { formatCalendarDate, formatClockTime, formatLocalDateTime, formatLogDateTimes, formatSpecialHoursName } from "../remote-client/date-format.mjs";
@@ -189,19 +191,28 @@ function AudioEditDialog({ item, onClose, onSave }: {
   </dialog>;
 }
 
+const formatAudioLevel = (amplitude: number) => amplitude > 0
+  ? `${(20 * Math.log10(amplitude)).toFixed(1)} dBFS`
+  : "silent";
+
 function LanRemoteSettings() {
   const [status, setStatus] = useState<Awaited<ReturnType<typeof window.twc.lanRemoteStatus>> | null>(null);
-  const [devices, setDevices] = useState<Awaited<ReturnType<typeof window.twc.lanRemoteClients>>>({ requests: [], clients: [] });
+  const [devices, setDevices] = useState<Awaited<ReturnType<typeof window.twc.lanRemoteClients>>>({ requests: [], enrollmentRequests: [], clients: [], revocations: [] });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [showCode, setShowCode] = useState(false);
+  const [stream, setStream] = useState<Awaited<ReturnType<typeof window.twc.systemAudioStatus>> | null>(null);
+  const [streamError, setStreamError] = useState("");
+  const [certificateNotice, setCertificateNotice] = useState("");
+  const [certificateError, setCertificateError] = useState("");
+  const [certificateStatus, setCertificateStatus] = useState<{ ready: boolean; recoveryRequired: boolean; fingerprint: string | null } | null>(null);
   useEffect(() => {
     if (busy) return;
     let active = true;
     const refresh = () => {
-      void Promise.all([window.twc.lanRemoteStatus(), window.twc.lanRemoteClients()]).then(([value, devices]) => {
-        if (active) { setStatus(value); setDevices(devices); }
+      void Promise.all([window.twc.lanRemoteStatus(), window.twc.lanRemoteClients(), window.twc.systemAudioStatus()]).then(([value, devices, live]) => {
+        if (active) { setStatus(value); setDevices(devices); setStream(live); }
       }).catch(() => {
         if (active) setError("Could not check LAN remote access.");
       });
@@ -210,6 +221,19 @@ function LanRemoteSettings() {
     const timer = window.setInterval(refresh, 3000);
     return () => { active = false; window.clearInterval(timer); };
   }, [busy]);
+  useEffect(() => { void window.twc.certificateStatus().then(setCertificateStatus).catch(() => setCertificateStatus({ ready: false, recoveryRequired: true, fingerprint: null })); }, []);
+
+  async function configureStream(enabled: boolean, targets: string[]) {
+    setBusy(true);
+    setStreamError("");
+    try {
+      setStream(await window.twc.configureSystemAudio(enabled, targets));
+    } catch {
+      setStreamError("Could not save System Audio settings.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function configure(enabled: boolean) {
     if (!enabled && !window.confirm("Disable LAN remote access? Clients will go offline until it is enabled again.")) return;
@@ -219,8 +243,8 @@ function LanRemoteSettings() {
     try {
       setStatus(await window.twc.configureLanRemote(enabled));
       if (!enabled) setShowCode(false);
-    } catch {
-      setError("Could not save the LAN remote access preference.");
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Remote Access configuration failed.");
     } finally {
       setBusy(false);
     }
@@ -258,14 +282,14 @@ function LanRemoteSettings() {
     }
   }
 
-  async function manageClient(action: () => Promise<boolean | void>, message: string) {
+  async function manageClient(action: () => Promise<any>, message: string) {
     setBusy(true);
     setError("");
     setNotice("");
     try {
       const result = await action();
       if (result === false) setError("This pairing request has expired or was already handled.");
-      else setNotice(message);
+      else if (!result?.cancelled) setNotice(message);
       setDevices(await window.twc.lanRemoteClients());
     } catch {
       setError("Could not update the Client pairing.");
@@ -273,6 +297,17 @@ function LanRemoteSettings() {
       setBusy(false);
     }
   }
+
+  const streamState = stream?.startupError ? "Settings unavailable"
+    : !stream?.ready ? "Loading settings"
+    : !stream.enabled ? "Disabled"
+    : !stream.targets.length ? "Select stream recipients"
+    : !status?.enabled ? "Waiting for LAN Remote Access"
+    : !status.online ? "Reconnecting to LAN"
+    : stream.error ? "Capture unavailable"
+    : stream.starting ? "Starting audio capture"
+    : stream.codec && stream.connectedTargets.length ? `Streaming to ${stream.connectedTargets.length} ${stream.connectedTargets.length === 1 ? "Client" : "Clients"}`
+    : "Waiting for selected Clients";
 
   return (
     <>
@@ -314,6 +349,115 @@ function LanRemoteSettings() {
         {notice && <SettingsStatus live tone="success">{notice}</SettingsStatus>}
         {(error || status?.error) && <p className="settings-error" role="alert">{error || status?.error}</p>}
       </SettingsCard>
+      <SettingsCard title="Client Certificate Enrollment" description="Exchange public certificate files with paired Clients to prepare them for the upcoming secure connection migration.">
+        <p>Restricted bootstrap HTTPS: {status?.bootstrapOnline ? `Online at ${status.bootstrapAddress}:38945` : "Unavailable"}</p>
+        {status?.bootstrapError && <p className="settings-error" role="alert">{status.bootstrapError}</p>}
+        <small>Bootstrap accepts only signed enrollment requests and private polling checks. It does not expose playback, dashboard, configuration, or audio APIs.</small>
+        <p>Scheduler identity fingerprint: <code className="certificate-enrollment-fingerprint">{certificateStatus?.fingerprint || (certificateStatus?.recoveryRequired ? "Recovery Required" : "Loading")}</code></p>
+        {certificateStatus?.ready && <SettingsStatus tone="success">Scheduler identity ready</SettingsStatus>}
+        <div className="settings-actions">
+          <button className="subtle" type="button" disabled={busy} onClick={() => { setCertificateError(""); setCertificateNotice(""); void window.twc.certificateExportTrust().then(ok => { if (ok) setCertificateNotice("Public Scheduler trust information exported."); }).catch(error => setCertificateError(error?.message || "Could not export Scheduler trust information.")); }}>Export Scheduler Trust File</button>
+          <button className="primary" type="button" disabled={busy} onClick={() => { setCertificateError(""); setCertificateNotice(""); void window.twc.certificateImportCsr().then(result => { if (!result.cancelled) setCertificateNotice(`Certificate issued for ${result.name || "Client"} (${result.status || "pending"}). Fingerprint: ${result.fingerprint || "unknown"}`); }).catch(error => setCertificateError(error?.message || "Could not process the Client request.")); }}>Import CSR and Review</button>
+        </div>
+        <small>Only an existing paired Client can enroll. Issued certificates remain pending until later transport activation. Private keys never leave either computer.</small>
+        {certificateNotice && <SettingsStatus live tone="success">{certificateNotice}</SettingsStatus>}
+        {certificateError && <p className="settings-error" role="alert">{certificateError}</p>}
+        <div className="settings-detail-row">
+          {devices.clients.map(({ id, name, certificate }) => (
+            <span className="certificate-enrollment-client" key={id}>
+              <strong>{name}</strong>
+              <SettingsStatus tone={certificate?.status === "active" ? "success" : certificate?.status === "pending" ? "pending"
+                : certificate?.status === "revoked" ? "error" : "neutral"}>
+                {certificate?.status === "active" ? "Active" : certificate?.status === "pending" ? "Certificate Ready"
+                  : certificate?.status ?? "Not Enrolled"}
+              </SettingsStatus>
+              {certificate && <span className="certificate-enrollment-expiration">expires {certificate.notAfter}</span>}
+            </span>
+          ))}
+        </div>
+      </SettingsCard>
+      <SettingsCard title="System Audio" description="Share the Windows output mix, including Spotify and other sounds playing on this PC.">
+        <div className="settings-detail-row system-audio-control">
+          <div>
+            <label className="toggle-label system-audio-toggle">
+              <input type="checkbox" role="switch" checked={stream?.enabled ?? false}
+                disabled={busy || !stream?.ready} aria-describedby="system-audio-description"
+                onChange={event => { if (stream) void configureStream(event.target.checked, stream.targets); }} />
+              <strong>Stream system audio to Clients</strong>
+            </label>
+            <small id="system-audio-description">Automatically share this PC’s Windows audio output with selected connected Clients.</small>
+          </div>
+          <SettingsStatus live tone={stream?.connectedTargets.length && status?.online ? "success" : stream?.enabled && stream.ready ? "pending" : "neutral"}>
+            {streamState}
+          </SettingsStatus>
+        </div>
+        <div className="settings-detail-row system-audio-mixer">
+          <button className="subtle" type="button" onClick={() => {
+            setStreamError("");
+            void window.twc.openSystemAudioVolumeMixer().then(opened => {
+              if (!opened) setStreamError("Windows Volume Mixer is unavailable.");
+            }).catch(() => setStreamError("Could not open Windows Volume Mixer."));
+          }}>Open Windows Volume Mixer</button>
+          <small>To keep another app out of the stream, mute it in Volume Mixer or route it to a different output from Spotify.</small>
+        </div>
+        {(streamError || stream?.startupError || stream?.error) && <p className="settings-error" role="alert">{streamError || stream?.startupError || stream?.error}</p>}
+        <fieldset className="system-audio-recipients" disabled={busy || !stream?.ready}>
+          <legend>Stream recipients</legend>
+          {!devices.clients.length && <p>Pair a Client to select it here.</p>}
+          {devices.clients.map(client => {
+            const selected = stream?.targets.includes(client.id) ?? false;
+            const receiving = stream?.connectedTargets.includes(client.id) ?? false;
+            return <label key={client.id} className={`settings-detail-row system-audio-recipient${selected ? " selected" : ""}`}>
+              <input type="checkbox" checked={selected}
+                onChange={event => {
+                  if (!stream) return;
+                  const targets = event.target.checked ? [...stream.targets, client.id] : stream.targets.filter(id => id !== client.id);
+                  void configureStream(stream.enabled, targets);
+                }} />
+              <span className="system-audio-client"><strong>{client.name}</strong><small>{client.address || "IP unavailable"}</small></span>
+              <SettingsStatus tone={receiving || client.online ? "success" : "neutral"}>
+                {receiving ? "Receiving audio" : client.online ? "Online" : "Offline"}
+              </SettingsStatus>
+            </label>;
+          })}
+        </fieldset>
+        {stream?.ready && <details className="settings-advanced system-audio-diagnostics">
+          <summary>Stream diagnostics <ChevronRight size={16} aria-hidden="true" /></summary>
+          <div className="system-audio-diagnostic-groups">
+            <section>
+              <h4>Capture and encoding</h4>
+              <div>Stream {stream.diagnostics.sampleRate / 1000} kHz · {stream.diagnostics.channels} channels
+                {stream.codec && ` · ${stream.codec === "opus" ? "Opus" : "PCM"}`}
+                {stream.diagnostics.bitrate && ` · ${stream.diagnostics.bitrate / 1000} kbps target`}</div>
+              <div>Capture track {stream.diagnostics.captureRate ? `${stream.diagnostics.captureRate / 1000} kHz` : "rate unavailable"}
+                {stream.diagnostics.captureChannels ? ` · ${stream.diagnostics.captureChannels} channels` : ""}</div>
+              <div>Reported default output {stream.diagnostics.defaultOutput ?? "unavailable"} · {stream.diagnostics.defaultOutputChanges} observed changes</div>
+              <div>{stream.diagnostics.trackFormatChanges} capture track changes · {stream.diagnostics.trackMutes} capture mutes
+                {stream.diagnostics.trackMuted && " · Capture currently muted"}</div>
+              <div>{stream.diagnostics.captured} captured · {stream.diagnostics.encoded} Opus encoded</div>
+              <div>{stream.diagnostics.dropped} dropped · {stream.diagnostics.captureGaps} capture gaps · {stream.diagnostics.encoderDrops} encoder drops · {stream.diagnostics.queueDrops} queue evictions</div>
+              {stream.diagnostics.level && <div>
+                Capture level over one second · Left RMS {formatAudioLevel(stream.diagnostics.level.leftRms)} · Right RMS {formatAudioLevel(stream.diagnostics.level.rightRms)}
+                {" · "}Peak {formatAudioLevel(stream.diagnostics.level.peak)} · {stream.diagnostics.level.fullScaleSamples} samples at or above full scale
+              </div>}
+              {stream.diagnostics.maxCallbackIntervalMs !== null && <div>Longest capture callback interval in the last measurement {Math.round(stream.diagnostics.maxCallbackIntervalMs)} ms</div>}
+              {stream.diagnostics.encodingMs !== null && stream.codec === "opus" && <div>Average encoder turnaround {Math.round(stream.diagnostics.encodingMs)} ms</div>}
+              {stream.diagnostics.captureCpu !== null && <div>Capture renderer CPU {stream.diagnostics.captureCpu.toFixed(1)}%
+                {stream.diagnostics.captureWorkingSetMiB !== null && ` · ${Math.round(stream.diagnostics.captureWorkingSetMiB)} MiB memory`}</div>}
+              {stream.diagnostics.encodingError && <div>{stream.diagnostics.encodingError}</div>}
+            </section>
+            <section>
+              <h4>Delivery</h4>
+              <div>Payload {stream.diagnostics.payloadKbps ?? "—"} kbps · {stream.diagnostics.connected} connected Clients</div>
+              <div>{stream.diagnostics.transmitted} writes across Clients · {stream.diagnostics.invalidFrames} invalid frames</div>
+              <div>{stream.diagnostics.captureQueue} frames at last drain · {stream.diagnostics.transmitQueueBytes} bytes queued for transmission
+                {stream.diagnostics.captureToSendMs !== null && ` · ${Math.round(stream.diagnostics.captureToSendMs)} ms average capture-to-write`}</div>
+              <div>{stream.diagnostics.sendFailures} send failures · {stream.diagnostics.slowDisconnects} slow connections closed</div>
+              {stream.diagnostics.lastFrameAt && <div>Last audio frame {formatLocalDateTime(stream.diagnostics.lastFrameAt, { seconds: true })}</div>}
+            </section>
+          </div>
+        </details>}
+      </SettingsCard>
       <SettingsCard title="Pairing Requests" description="Match the code shown in TWC Spotify Client before approving a request.">
         {!devices.requests.length && <p>No pending requests.</p>}
         {devices.requests.map(request => (
@@ -326,6 +470,18 @@ function LanRemoteSettings() {
           </div>
         ))}
       </SettingsCard>
+      <SettingsCard title="Secure Enrollment Requests" description="Verify the Client comparison code before approving certificate enrollment.">
+        {!devices.enrollmentRequests?.length && <p>No pending secure enrollment requests.</p>}
+        {devices.enrollmentRequests?.map(request => <div className="settings-detail-row" key={request.id}>
+          <div><strong>{request.migration ? "Legacy migration" : "Secure enrollment"} ? Device {request.deviceId}</strong><span>Comparison code <code>{request.code}</code></span>
+            <span>Created {formatLocalDateTime(request.createdAt, { seconds: true })} · expires {formatLocalDateTime(request.expiresAt, { seconds: true })}</span>
+          </div>
+          <div className="settings-actions">
+            <button className="primary" type="button" disabled={busy} onClick={() => void manageClient(() => window.twc.decideLanBootstrapRequest(request.id, true), "Secure enrollment approved for certificate issuance.")}>Approve</button>
+            <button className="subtle" type="button" disabled={busy} onClick={() => void manageClient(() => window.twc.decideLanBootstrapRequest(request.id, false), "Secure enrollment rejected.")}>Reject</button>
+          </div>
+        </div>)}
+      </SettingsCard>
       <SettingsCard title="Paired Clients" description="Review recent connections and revoke access for Clients you no longer use.">
         {!devices.clients.length && <p>No paired Clients.</p>}
         {devices.clients.map(client => (
@@ -335,13 +491,29 @@ function LanRemoteSettings() {
               <span>Last connected {client.lastSeen ? formatLocalDateTime(client.lastSeen, { seconds: true }) : "Unknown"}</span>
               <SettingsStatus tone={client.online ? "success" : "neutral"}>{client.online ? "Online" : "Offline"}</SettingsStatus>
             </div>
-            <button className="danger" type="button" disabled={busy} onClick={() => {
-              if (window.confirm("Revoke pairing for " + client.name + "? This Client will need to pair again.")) {
-                void manageClient(() => window.twc.revokeLanClient(client.id), "Client pairing revoked.");
-              }
-            }}>Revoke Pairing</button>
+            <button className="danger" type="button" disabled={busy} onClick={() => void manageClient(() => window.twc.revokeLanClient(client.id), "Client revocation durably committed.")}>Revoke Client</button>
           </div>
         ))}
+        {!!devices.revocations.length && <details><summary>Revocation history</summary>
+          {devices.revocations.slice().reverse().map(operation => <div className="settings-detail-row" key={operation.operationId}>
+            <div><strong>{operation.kind === "client-forget" ? "Client initiated Forget" : "Administrator revocation"}</strong>
+              <span>Device {operation.deviceId} · {formatLocalDateTime(operation.committedAt || operation.createdAt, { seconds: true })}</span>
+              <SettingsStatus tone={operation.state === "committed" ? "success" : "pending"}>{operation.state === "committed" ? "Revoked" : "Revocation pending"}</SettingsStatus>
+              {operation.restoration && <span>
+                {operation.restoration.completedAt !== null
+                  ? `Restoration completed ${formatLocalDateTime(operation.restoration.completedAt, { seconds: true })}`
+                  : operation.restoration.superseded ? "Restoration superseded" : "Awaiting secure enrollment"}
+                {` ? Admin authorized ${formatLocalDateTime(operation.restoration.requestedAt, { seconds: true })}`}
+              </span>}
+            </div>
+            {operation.state === "committed" && <button className="subtle" type="button" disabled={busy || !operation.canRestore}
+              title={operation.canRestore ? undefined : "This revocation is not eligible for secure restoration."}
+              onClick={() => void manageClient(() => window.twc.unrevokeLanClient(operation.operationId),
+                "Restoration authorized. On the Client, select Recover Client credentials to finish secure activation.")}>
+              Unrevoke
+            </button>}
+          </div>)}
+        </details>}
         <div className="settings-actions">
           <button className="danger" type="button" disabled={busy} onClick={() => void revokePairings()}>Revoke All Client Pairings</button>
         </div>
@@ -514,23 +686,37 @@ function RemoteControllerDownload() {
   }, []);
 
   return (
-    <div className="panel form-panel">
+    <section className="panel form-panel client-download-panel">
       <h3>TWC Spotify Client</h3>
       {installer ? (
         <>
           <div className="setting-readonly"><strong>Latest version</strong><span>{installer.version}</span></div>
           <p><a href={installer.url} target="_blank" rel="noreferrer">Download Windows installer</a></p>
-          <details><summary>Installer SHA-256</summary><code style={{ overflowWrap: "anywhere" }}>{installer.sha256}</code></details>
+          <details className="settings-advanced"><summary>Installer SHA-256</summary><code style={{ overflowWrap: "anywhere" }}>{installer.sha256}</code></details>
         </>
       ) : (
         <p role="status">{error ? "Could not check GitHub for the installer. Reopen LAN Remote to retry." : installer === null ? "The Windows installer is not available in a published release yet." : "Checking for the latest version…"}</p>
       )}
+      <h4>Client installation and secure connection</h4>
       <ol>
-        <li>Enable LAN remote access above and keep the Scheduler running.</li>
-        <li>On the other Windows computer, run the installer and open TWC Spotify Client.</li>
-        <li>Select this Scheduler in the Client or enter the Scheduler address shown above. Match the pairing code in Pairing Requests and approve the Client.</li>
+        <li>Enable LAN Remote Access on the Main Scheduler PC and keep the Scheduler running.</li>
+        <li>Download and install TWC Spotify Client on the other Windows computer.</li>
+        <li>Open TWC Spotify Client and select the Main Scheduler from the available Scheduler list, or enter its LAN IP address.</li>
+        <li>Verify the Scheduler identity by independently comparing its CA fingerprint with the fingerprint displayed by the Main Scheduler.</li>
+        <li>Once the Scheduler identity is verified, click <strong>Request Secure Enrollment</strong> on the Client.</li>
+        <li>On the Main Scheduler PC, open Settings and locate <strong>Secure Enrollment Requests</strong>.</li>
+        <li>Verify the Client comparison code and approve the enrollment request.</li>
+        <li>Wait for the Client to retrieve its certificate and complete secure activation.</li>
+        <li>Confirm that the Client displays <strong>Online — Secure mTLS · Port 38944</strong>.</li>
       </ol>
-    </div>
+      <h4>Important note</h4>
+      <ul>
+        <li>Keep the Main Scheduler running during enrollment and connection.</li>
+        <li>Secure enrollment requires Admin approval.</li>
+        <li>Do not use Legacy Pairing for a new Secure Enrollment setup.</li>
+        <li>Once enrolled, the Client should reconnect securely when the Scheduler becomes available again.</li>
+      </ul>
+    </section>
   );
 }
 
@@ -540,6 +726,7 @@ export default function App() {
     [data, setData] = useState<any>(seed),
     [branding, setBranding] = useState<any>({ pharmacyName: "TWC Stafford", pharmacyLogo: "", pharmacyIcon: "", version: "" }),
     [updateStatus, setUpdateStatus] = useState<any>({ status: "idle", currentVersion: "…", message: "Loading update status…" }),
+    [releaseNotesRequest, setReleaseNotesRequest] = useState(0),
     [backupStatus, setBackupStatus] = useState<any>(null),
     [restoreBackupPreview, setRestoreBackupPreview] = useState<any>(null),
     [spotify, setSpotify] = useState<any>({
@@ -714,24 +901,39 @@ export default function App() {
       setPendingDefaultPlaylist(null);
     }
   }
-  const persist = async (next: any, replaceDefaultPlaylist = false) => {
-    setData((current: any) => replaceDefaultPlaylist ? next : {
-      ...next,
-      settings: {
-        ...next.settings,
-        defaultPlaylist: current.settings.defaultPlaylist,
-        defaultPlaylistUri: current.settings.defaultPlaylistUri,
-      },
+  const saveQueue = useRef(Promise.resolve());
+  const persist = (next: any, replaceDefaultPlaylist = false) => {
+    const changes = Object.fromEntries(Object.entries(next).filter(([key, value]) =>
+      key !== "settings" && key !== "logs" && value !== data[key]));
+    const settings = Object.fromEntries(Object.entries(next.settings).filter(([key, value]) =>
+      value !== data.settings[key]));
+    const save = saveQueue.current.then(async () => {
+      try {
+        const latest = await window.twc.load();
+        const merged = { ...latest, ...changes, settings: { ...latest.settings, ...settings } };
+        await window.twc.save(merged, replaceDefaultPlaylist);
+        setData((current: any) => ({
+          ...current,
+          ...changes,
+          settings: {
+            ...current.settings,
+            ...settings,
+            ...(replaceDefaultPlaylist ? {} : {
+              defaultPlaylist: current.settings.defaultPlaylist,
+              defaultPlaylistUri: current.settings.defaultPlaylistUri,
+            }),
+          },
+        }));
+        return true;
+      } catch (error) {
+        const message = `Could not save application settings: ${String(error).replace(/^Error: .*?Error: |^Error: /, "")}`;
+        notify(message);
+        void window.twc.log("error", message).catch(() => undefined);
+        return false;
+      }
     });
-    try {
-      await window.twc.save(next, replaceDefaultPlaylist);
-    } catch (e) {
-      notify(String(e));
-      void window.twc.log(
-        "error",
-        `Could not save application settings: ${String(e)}`,
-      );
-    }
+    saveQueue.current = save.then(() => undefined);
+    return save;
   };
   const stopTestAdvertisement = () => {
     const generation = advertisementTestGeneration.current++;
@@ -1262,7 +1464,7 @@ export default function App() {
         );
       if (spotify.connected) {
         try {
-          const state = await window.twc.spotifyPlayback();
+          const state = await window.twc.spotifyPlayback(true);
           setPlayback(state);
           setPlaybackError("");
         } catch (error) {
@@ -1401,8 +1603,18 @@ export default function App() {
     data.settings.googleSyncMinutes,
   ]);
   const nextSchedule = useMemo(
-    () => dashboardNextAction(data.settings, data.schedules, data.exceptions || [], localNow),
-    [data.settings, data.schedules, data.exceptions, localNow],
+    () => dashboardNextAction(data.settings, data.schedules, data.exceptions || [], localNow, {
+      announcementSchedules: data.announcementSchedules || [],
+      advertisementSchedules: data.advertisementSchedules || [],
+      announcements: data.announcements || [],
+      advertisements: data.advertisements || [],
+      randomTimes: new Map((data.advertisementSchedules || []).filter((schedule: any) => schedule.type === "random")
+        .map((schedule: any) => [schedule.id, Number(localStorage.getItem(`twc-advertisement-random-next:${schedule.id}`) || 0)])),
+      timeZone: typeof data.settings.timezone === "string" && data.settings.timezone
+        ? data.settings.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone,
+    }),
+    [data.settings, data.schedules, data.exceptions, data.announcementSchedules, data.advertisementSchedules,
+      data.announcements, data.advertisements, localNow],
   );
   const dashboardMinute = Math.floor(localNow.getTime() / 60_000);
   useEffect(() => {
@@ -1442,7 +1654,7 @@ export default function App() {
       playbackRequestInFlight.current = true;
       const version = playbackSyncVersion.current;
       try {
-        const state = await window.twc.spotifyPlayback();
+        const state = await window.twc.spotifyPlayback(true);
         if (active && version === playbackSyncVersion.current) {
           setPlayback(state);
           setPlaybackError("");
@@ -1535,10 +1747,7 @@ export default function App() {
     }
     try {
       const playlists = await window.twc.playlists();
-      const latest = await window.twc.load();
-      await window.twc.save({ ...latest, playlists });
-      setData((current: any) => ({ ...current, playlists }));
-      notify("Spotify account verified and playlists loaded.");
+      if (await persist({ ...data, playlists })) notify("Spotify account verified and playlists loaded.");
     } catch (error) {
       notify(`Spotify connected. Playlist loading failed: ${String(error).replace(/^Error: /, "")}`);
     }
@@ -1559,8 +1768,7 @@ export default function App() {
     try {
       const ps = await window.twc.playlists();
       const next = { ...data, playlists: ps };
-      await persist(next);
-      notify(`Loaded ${ps.length} playlists from Spotify.`);
+      if (await persist(next)) notify(`Loaded ${ps.length} playlists from Spotify.`);
     } catch (e) {
       notify(String(e));
       void window.twc.log("error", `Playlist refresh failed: ${String(e)}`);
@@ -1876,24 +2084,24 @@ export default function App() {
       }
     } catch (error) { notify(String(error).replace(/^Error: /, "")); }
   }
-  function saveSchedule(s: Schedule) {
+  async function saveSchedule(s: Schedule) {
     const arr = [...data.schedules];
     const i = arr.findIndex((x: Schedule) => x.id === s.id);
     if (i >= 0) arr[i] = s;
     else arr.push(s);
-    persist({ ...data, schedules: arr });
+    if (!await persist({ ...data, schedules: arr })) return;
     void window.twc.log(
       "info",
       `${i >= 0 ? "Updated" : "Created"} schedule ${s.name}`,
     );
     setModal(false);
   }
-  function removeSchedule(s: Schedule) {
+  async function removeSchedule(s: Schedule) {
     if (window.confirm(`Delete "${s.name}"?`)) {
-      persist({
+      if (!await persist({
         ...data,
         schedules: data.schedules.filter((x: Schedule) => x.id !== s.id),
-      });
+      })) return;
       void window.twc.log("info", `Deleted schedule ${s.name}`);
     }
   }
@@ -1931,6 +2139,7 @@ export default function App() {
   ];
   return (
     <div className="window">
+      <ReleaseNotes requested={releaseNotesRequest} />
       <header className="titlebar">
         <button
           className="title-menu icon-wrapper"
@@ -2043,7 +2252,7 @@ export default function App() {
                 </button>
               </section>
               <section className="status-card">
-                <DashboardStatusUnit label="CURRENT STATUS" icon={Play} iconClass="round-icon" fill="currentColor">
+                <DashboardStatusUnit label="CURRENT STATUS" icon={Play} iconFill="#F1F4FB">
                   <b>
                     {playback?.is_playing
                       ? "Playing"
@@ -2076,7 +2285,7 @@ export default function App() {
                             : "Connect Spotify to control playback")}
                   </span>
                 </DashboardStatusUnit>
-                <DashboardStatusUnit label="PLAYBACK DEVICE" icon={Monitor} iconClass="square-icon" size={29}>
+                <DashboardStatusUnit label="PLAYBACK DEVICE" icon={Monitor} iconFill="#F1F4FB">
                   <b>
                     {playback?.activeDeviceName || "No active Spotify device"}
                   </b>
@@ -2116,9 +2325,10 @@ export default function App() {
                     </span>
                   )}
                 </DashboardStatusUnit>
-                <DashboardStatusUnit label="NEXT SCHEDULED ACTION" icon={CalendarDays} iconClass="square-icon blue-icon" size={28}>
+                <DashboardStatusUnit label="NEXT SCHEDULED ACTION" icon={CalendarDays} iconFill="#F1F4FB">
                   <b>{nextSchedule.title}</b>
                   <span>{nextSchedule.description}</span>
+                  <span>{[nextSchedule.recurrence, nextSchedule.timeZone].filter(Boolean).join("  |  ")}</span>
                 </DashboardStatusUnit>
               </section>
               <section
@@ -2210,17 +2420,13 @@ export default function App() {
                     Spotify controls are temporarily disabled while an announcement or advertisement is playing.
                   </span>
                 )}
-                <span className="playback-note">
-                  {playback?.device?.supports_volume === false
-                    ? "Volume control unavailable on this device"
-                    : playbackError ||
-                      (playback?.device?.is_usable
-                        ? playback.device.is_active
-                          ? `Playback ${playback.is_playing ? "playing" : "paused"}  |  ${playback.device.name}`
-                          : `Ready to play on ${playback.device.name}`
-                        : spotify.connected
-                          ? "Waiting for Spotify to provide an available playback device"
-                          : "Connect Spotify to control playback")}
+                <span className="playback-note" role="status">
+                  {spotify.state === "reconnecting" || spotify.state === "playback-error" || (!playback && spotify.connected && playbackError)
+                    ? "Playback unavailable"
+                    : !spotify.connected ? "Spotify disconnected"
+                    : playbackLabel(playback?.is_playing === true, playback?.playlistPaused === true, playback?.playlistName)}
+                  {playback?.device?.supports_volume === false &&
+                    " · Volume control unavailable on this device"}
                 </span>
               </section>
               <section className="playlist-row">
@@ -3685,6 +3891,7 @@ export default function App() {
                   ) : updateStatus.status !== "installing" && (
                     <button className="primary" disabled={["unsupported", "checking", "available", "downloading"].includes(updateStatus.status)} onClick={() => { void window.twc.updaterCheck().then(setUpdateStatus).catch((error) => notify(String(error).replace(/^Error: /, ""))); }}>{updateStatus.status === "checking" ? "Checking…" : "Check for Updates"}</button>
                   )}
+                  <button className="subtle" onClick={() => setReleaseNotesRequest(value => value + 1)}>What's New</button>
                 </div>
               </SettingsCard>
                 </div>
@@ -3789,11 +3996,11 @@ export default function App() {
                       <h4>Backup selected for restore</h4>
                       <p>Created {formatLocalDateTime(restoreBackupPreview.createdAt, { seconds: true })} · Version {restoreBackupPreview.appVersion} · {(restoreBackupPreview.totalBytes / (1024 * 1024)).toFixed(1)} MB · {restoreBackupPreview.fileCount} files</p>
                       <p>Includes: {restoreBackupPreview.categories.join(", ")}</p>
+                      {restoreBackupPreview.restoreKind === "complete" && <p><strong>Complete Scheduler backup.</strong> Application and Scheduler security state will be restored together from this archive.</p>}
+                      {restoreBackupPreview.restoreKind === "legacy-application-data" && <p role="alert"><strong>Legacy application-data backup.</strong> It contains no Scheduler security state. Current certificates, pairings, assignments, and system-audio targets will be preserved.</p>}
                       <div className="form-inline">
                         <button className="danger" disabled={backupStatus?.busy} onClick={async () => {
-                          const approved = window.confirm("Restore this backup? Current application data will first be saved as a safety backup. The application will restart after the restore.");
-                          if (!approved) return;
-                          try { await window.twc.backupRestore(restoreBackupPreview.token); setRestoreBackupPreview(null); notify("Restore completed. Restarting the application…"); }
+                          try { const result = await window.twc.backupRestore(restoreBackupPreview.token); if (result?.cancelled) return; setRestoreBackupPreview(null); notify("Restore completed. Restarting the application…"); }
                           catch (error) { notify(`Restore failed: ${String(error).replace(/^Error: /, "")}`); }
                         }}>Restore and Restart</button>
                         <button className="subtle" onClick={() => setRestoreBackupPreview(null)}>Cancel</button>
@@ -4783,6 +4990,7 @@ function ScheduleDialog({
   onSave,
   notify,
 }: any) {
+  const [saving, setSaving] = useState(false);
   const [form, setForm] = useState<Schedule>(
     initial || {
       id: crypto.randomUUID(),
@@ -4798,8 +5006,9 @@ function ScheduleDialog({
   );
   const set = (k: string, v: any) => setForm({ ...form, [k]: v });
   const specificDate = form.date !== undefined;
-  function submit(e: any) {
+  async function submit(e: any) {
     e.preventDefault();
+    if (saving) return;
     if (!form.name.trim()) {
       notify("Enter a schedule name.");
       return;
@@ -4827,11 +5036,16 @@ function ScheduleDialog({
       return;
     }
     const overlap = playlists.find((p: any) => p.id === form.playlistId);
-    onSave({
-      ...form,
-      playlistName: overlap?.name || "",
-      name: form.name.trim(),
-    });
+    setSaving(true);
+    try {
+      await onSave({
+        ...form,
+        playlistName: overlap?.name || "",
+        name: form.name.trim(),
+      });
+    } finally {
+      setSaving(false);
+    }
   }
   return (
     <div
@@ -4956,9 +5170,9 @@ function ScheduleDialog({
           <button type="button" className="subtle" onClick={onCancel}>
             Cancel
           </button>
-          <button className="primary">
+          <button className="primary" disabled={saving}>
             <Check size={17} />
-            Save schedule
+            {saving ? "Saving schedule…" : "Save schedule"}
           </button>
         </div>
       </form>

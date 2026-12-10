@@ -16,6 +16,7 @@ import { authorizeSpotify, spotifyRedirectUri } from '../dist-electron/spotify-o
 import { captureQuietPlayback, quietRestorePlan } from '../dist-electron/quiet-state.js';
 import { activeDeviceId, activePlaybackDeviceName, pauseSpotifyPlayback, playbackCommand, playlistPlaybackCommand, transferPlaybackCommand, shouldLaunchSpotifyDesktop } from '../dist-electron/spotify-playback.js';
 import { RendererAudioActivity } from '../dist-electron/active-audio.js';
+import { playbackLabel } from '../dist-electron/playback-display.js';
 import { findLanNetwork, isLanPeer, LanRemote } from '../dist-electron/lan-remote.js';
 import { LanPairings } from '../dist-electron/lan-pairing.js';
 import { clientUpcomingActions, remotePlaybackBlock, remoteScheduleSummary } from '../dist-electron/lan-remote-dashboard.js';
@@ -97,6 +98,7 @@ it('restores saved Spotify credentials, refreshes them, and keeps authorization 
   const clientId = 'b'.repeat(32);
   let clock = Date.now(), refreshMode = 'good', refreshes = 0, browserHolds = false, profileValid = true;
   let devices = [], playing = false;
+  let activePlaylist = 'A'.repeat(22);
   const commands = [];
   const key = crypto.randomBytes(32);
   const safeStorage = {
@@ -129,8 +131,12 @@ it('restores saved Spotify credentials, refreshes them, and keeps authorization 
     }
     if (endpoint === '/v1/me') return Response.json(profileValid ? { id: 'test-user', display_name: 'Test listener' } : null);
     if (endpoint === '/v1/me/player/devices') return Response.json({ devices });
-    if (endpoint === '/v1/me/playlists') return Response.json({ items: [{ id: 'fixture-playlist', name: 'Fixture playlist' }] });
-    if (endpoint === '/v1/me/player') return Response.json({ is_playing: playing, device: devices[0], item: { name: 'Test track' } });
+    if (endpoint === '/v1/me/playlists') return Response.json({ items: [{ id: 'A'.repeat(22), name: 'Fixture playlist' }] });
+    if (endpoint === '/v1/playlists/' + 'B'.repeat(22)) return Response.json({ name: 'External playlist' });
+    if (endpoint === '/v1/me/player') return devices.length ? Response.json({
+      is_playing: playing, device: devices[0], item: { name: 'Test track' },
+      context: { uri: 'spotify:playlist:' + activePlaylist },
+    }) : new Response(null, { status: 204 });
     assert.notEqual(request.method, 'GET');
     commands.push(endpoint);
     if (endpoint.endsWith('/play')) playing = true;
@@ -194,10 +200,19 @@ it('restores saved Spotify credentials, refreshes them, and keeps authorization 
     devices = [{ id: 'fixture-device', name: 'Fixture device', is_active: true }];
     await restarted.tick();
     assert.equal((await restarted.invoke('spotify:playback')).device.name, 'Fixture device');
-    assert.equal((await restarted.invoke('spotify:playlists'))[0].name, 'Fixture playlist');
-    assert.equal((await restarted.invoke('spotify:control', 'play')).is_playing, true);
+    const playlists = await restarted.invoke('spotify:playlists');
+    assert.equal(playlists[0].name, 'Fixture playlist');
+    await restarted.invoke('data:save', { ...await restarted.invoke('data:load'), playlists });
+    const started = await restarted.invoke('spotify:control', 'play');
+    assert.equal(playbackLabel(started.is_playing, started.playlistPaused, started.playlistName), 'Now playing: Fixture playlist');
+    activePlaylist = 'B'.repeat(22);
+    const switched = await restarted.invoke('spotify:playback', true);
+    assert.equal(playbackLabel(switched.is_playing, switched.playlistPaused, switched.playlistName), 'Now playing: External playlist');
     await restarted.invoke('spotify:control', 'next');
-    assert.equal((await restarted.invoke('spotify:control', 'pause')).is_playing, false);
+    const paused = await restarted.invoke('spotify:control', 'pause');
+    assert.equal(playbackLabel(paused.is_playing, paused.playlistPaused, paused.playlistName), 'Paused: External playlist');
+    devices = [];
+    assert.equal(await restarted.invoke('spotify:playback', true), null);
     assert.deepEqual(commands, ['/v1/me/player/play', '/v1/me/player/next', '/v1/me/player/pause']);
 
     browserHolds = true;
@@ -230,7 +245,7 @@ it('restores saved Spotify credentials, refreshes them, and keeps authorization 
   }
 });
 
-it('keeps playback intact on save and uses the latest persisted default at each scheduled start', async () => {
+it('preserves settings, schedules and Spotify playlists in the packaged Scheduler store across restarts', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'twc-default-playlist-ipc-'));
   const mainUrl = new URL('../dist-electron/main.js', import.meta.url);
   const require = createRequire(mainUrl);
@@ -239,7 +254,17 @@ it('keeps playback intact on save and uses the latest persisted default at each 
   const uri = id => `spotify:playlist:${id}`;
   let playback = { is_playing: true, context: { uri: uri(playlistA) } };
   const commands = [];
+  const cover = 'https://seed-mix-image.spotifycdn.com/v6/img/artist/fixture';
+  let playlistTitle = 'Daily mix';
   const mockSpotifyRequest = async (method, endpoint, body) => {
+    if (method === 'GET' && endpoint.startsWith('/me/playlists?')) return {
+      items: [
+        { id: playlistA, name: playlistTitle, description: null, images: [{ url: cover }], items: { total: 25 }, owner: { id: 'fixture' }, public: null },
+        { id: playlistA, name: 'Duplicate item' },
+        { id: playlistB, name: 'Optional fields missing' },
+        { id: playlistC, name: 'Nullable optional fields', uri: null, tracks: null, images: null },
+      ],
+    };
     if (method === 'GET' && endpoint === '/me/player') return playback;
     if (method === 'GET' && endpoint === '/me/player/devices') return { devices: [{ id: 'desktop', is_active: true }] };
     assert.equal(method, 'PUT');
@@ -247,12 +272,13 @@ it('keeps playback intact on save and uses the latest persisted default at each 
     commands.push(body.context_uri);
     playback = { is_playing: true, context: { uri: body.context_uri } };
   };
-  const startMain = () => {
+  const startMain = (profile = dir) => {
     const handlers = new Map();
     const electron = {
       app: {
-        getPath: () => dir,
-        getAppPath: () => dir,
+        isPackaged: true,
+        getPath: () => profile,
+        getAppPath: () => profile,
         getVersion: () => '1.0.0',
         requestSingleInstanceLock: () => true,
         whenReady: () => new Promise(() => {}),
@@ -260,10 +286,10 @@ it('keeps playback intact on save and uses the latest persisted default at each 
       },
       ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
     };
-    const start = runInNewContext(`${mainSource}
+    const operations = runInNewContext(`${mainSource}
       spotifyRequest = mockSpotifyRequest;
       verifyScheduledPlaybackScopes = async () => {};
-      executeScheduleBoundary;
+      ({ start: executeScheduleBoundary, restoreAudio: restoreSystemAudioPreference });
     `, {
       exports: {},
       require: name => {
@@ -271,9 +297,9 @@ it('keeps playback intact on save and uses the latest persisted default at each 
         if (name === './security-utils') return { ...require(name), isTrustedIpcRequest: () => true };
         return require(name);
       },
-      Buffer, process, structuredClone, mockSpotifyRequest,
+      AbortSignal, Buffer, Error, process, structuredClone, mockSpotifyRequest,
     });
-    return { invoke: (name, ...args) => handlers.get(name)({}, ...args), start };
+    return { invoke: (name, ...args) => handlers.get(name)({}, ...args), ...operations };
   };
   const event = {
     schedule: { name: 'Music schedule', playlistId: playlistA },
@@ -281,10 +307,39 @@ it('keeps playback intact on save and uses the latest persisted default at each 
     overridePlaylistId: playlistA,
   };
   try {
-    const { invoke, start } = startMain();
+    const { invoke, start, restoreAudio } = startMain();
+    const { LanPairings } = require('./lan-pairing');
+    const pairings = new LanPairings(() => path.join(dir, 'lan-remote-pairings.json'));
+    const pairing = await pairings.issue('Audio Client');
+    const target = crypto.createHash('sha256').update(pairing).digest('hex');
+    await restoreAudio();
     const initial = await invoke('data:load');
+    assert.equal(invoke('system-audio:status').enabled, true);
+    await invoke('system-audio:configure', true, [target, 'f'.repeat(64)]);
+    const audioRestart = startMain();
+    await audioRestart.restoreAudio();
+    assert.equal(audioRestart.invoke('system-audio:status').enabled, true);
+    assert.deepEqual([...audioRestart.invoke('system-audio:status').targets], [target]);
+    await invoke('system-audio:configure', false, [target]);
     initial.settings.schedulerEnabled = false;
+    const fresh = await invoke('spotify:playlists');
+    assert.equal(fresh.length, 3);
+    assert.equal(fresh[0].image, cover);
+    assert.equal(fresh[0].tracks, 25);
+    assert.equal(fresh[1].uri, uri(playlistB));
+    assert.equal(fresh[1].tracks, 0);
+    assert.equal(fresh[2].description, '');
+    assert.equal(fresh[2].image, null);
+    initial.playlists = fresh;
+    initial.schedules = [{ id: 'persisted-music', name: 'Morning music', days: ['Mon'], start: '09:00',
+      end: '10:00', enabled: true, quiet: false, playlistId: playlistA }];
     await invoke('data:save', initial);
+    await assert.rejects(invoke('data:save', {
+      ...initial, playlists: [{ ...fresh[0], image: 'https://scdn.co.untrusted.example/cover' }],
+    }), /entry 1 \(image\)/);
+    await assert.rejects(invoke('data:save', {
+      ...initial, playlists: [{ ...fresh[0], tracks: -1 }],
+    }), /entry 1 \(tracks\)/);
     await assert.rejects(
       invoke('data:save', { ...initial, settings: { ...initial.settings, defaultPlaylist: playlistB, defaultPlaylistUri: null } }),
       /Invalid settings data/,
@@ -299,7 +354,19 @@ it('keeps playback intact on save and uses the latest persisted default at each 
     assert.equal(playback.context.uri, uri(playlistB));
 
     const restarted = startMain();
+    await restarted.restoreAudio();
+    assert.equal(restarted.invoke('system-audio:status').enabled, false);
+    assert.deepEqual([...restarted.invoke('system-audio:status').targets], [target]);
     const loaded = await restarted.invoke('data:load');
+    assert.equal(loaded.schedules[0].name, 'Morning music');
+    assert.equal(loaded.playlists[0].image, cover);
+    playlistTitle = 'Reloaded daily mix';
+    const refreshed = await restarted.invoke('spotify:playlists');
+    await restarted.invoke('data:save', { ...loaded, playlists: refreshed,
+      schedules: [{ ...loaded.schedules[0], name: 'Updated morning music' }] });
+    const rerun = await startMain().invoke('data:load');
+    assert.equal(rerun.playlists[0].name, playlistTitle);
+    assert.equal(rerun.schedules[0].name, 'Updated morning music');
     assert.equal(loaded.settings.defaultPlaylist, playlistB);
     assert.equal(loaded.settings.defaultPlaylistUri, uri(playlistB));
     assert.equal(loaded.settings.schedulerEnabled, false);
@@ -318,6 +385,29 @@ it('keeps playback intact on save and uses the latest persisted default at each 
 
     await restarted.invoke('data:save', initial, false, true);
     assert.equal((await restarted.invoke('data:load')).settings.defaultPlaylist, '');
+    const legacyProfile = path.join(dir, 'legacy');
+    await mkdir(legacyProfile);
+    const storage = path.join(legacyProfile, 'scheduler-data.json');
+    const legacy = await restarted.invoke('data:load');
+    legacy.playlists = [
+      { id: playlistA, name: 'Legacy playlist', uri: `spotify:user:owner:playlist:${playlistA}`, tracks: { total: 7 }, images: [{ url: cover }] },
+      { id: null, name: 'Broken record' },
+      { id: playlistB, name: 'Legacy playlist without optional fields' },
+    ];
+    const original = JSON.stringify(legacy);
+    await writeFile(storage, original);
+    const migration = startMain(legacyProfile);
+    const migrated = await migration.invoke('data:load');
+    assert.equal(migrated.schedules[0].id, 'persisted-music');
+    assert.equal(migrated.playlists.length, 2);
+    assert.equal(migrated.playlists[0].uri, uri(playlistA));
+    assert.equal(migrated.playlists[0].tracks, 7);
+    const backup = (await readdir(legacyProfile)).find(name => /^scheduler-data\.json\.playlists-.*\.bak$/.test(name));
+    assert.equal(await readFile(path.join(legacyProfile, backup), 'utf8'), original);
+    await migration.invoke('data:save', migrated);
+    const recovered = await startMain(legacyProfile).invoke('data:load');
+    assert.equal(recovered.schedules.length, 1);
+    assert.equal(recovered.playlists.length, 2);
     assert.throws(() => invoke('spotify:set-default-playlist', 'Display name'), /Select a valid Spotify playlist/);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -335,16 +425,18 @@ describe('LAN Spotify remote', () => {
     let settingsOpened = 0;
     runInNewContext(remoteScript, {
       location: { pathname: '/controller' },
-      clientSettings: { open: async () => { settingsOpened++; } },
+      clientSettings: {
+        secureMtl: true,
+        open: async () => { settingsOpened++; },
+        playback: async () => {
+          requests++;
+          return available ? { status: 200, body: { status: { spotify: 'connected' } } }
+            : { status: 503, body: { error: 'Offline' } };
+        },
+      },
       document: { getElementById: element },
       AbortSignal,
-      fetch: async (url, options) => {
-        requests++;
-        assert.equal(url, '/api/playback.getStatus');
-        assert.equal(options.headers.Authorization, undefined);
-        if (!available) throw new Error('Offline');
-        return { ok: true, json: async () => ({ status: { spotify: 'connected' } }) };
-      },
+      fetch: async () => { throw new Error('Desktop dashboard must not request Scheduler APIs directly.'); },
       setInterval: callback => { refresh = callback; },
     });
     const drawn = () => new Promise(resolve => setImmediate(resolve));
@@ -361,7 +453,8 @@ describe('LAN Spotify remote', () => {
     available = false;
     refresh();
     await drawn();
-    assert.equal(element('connection').textContent, 'Disconnected');
+    assert.equal(element('connection').textContent, 'Reconnecting');
+    assert.equal(element('dashboard').hidden, false);
     available = true;
     refresh();
     await drawn();
@@ -381,6 +474,7 @@ describe('LAN Spotify remote', () => {
     let remote;
     const playlistId = 'A'.repeat(22);
     const playlistChanges = [];
+    const schedulerSpotify = { computerName: 'SCHEDULER-PC', running: true, updatedAt: Date.now() };
     t.after(async () => { await remote?.close(); await rm(folder, { recursive: true, force: true }); });
     async function start(pairings, port = 0) {
       remote = new LanRemote({
@@ -389,7 +483,7 @@ describe('LAN Spotify remote', () => {
         blocked: () => blocked,
         dashboard: async token => {
           if (dashboardUnavailable) throw new Error("Temporary storage failure");
-          return { spotify: 'connected', blocked, defaultPlaylist: 'Saved default',
+          return { spotify: 'connected', blocked, defaultPlaylist: 'Saved default', schedulerSpotify,
             ...(token ? { playlists: [{ id: playlistId, name: 'Selected music' }] } : {}) };
         },
         control: async () => null,
@@ -418,7 +512,14 @@ describe('LAN Spotify remote', () => {
     assert.equal((await readFile(file, 'utf8')).includes(token), false);
     assert.equal((await call('pairing.create', paired, 'POST')).status, 401);
     assert.equal((await call('pairing.revoke', access, 'POST')).status, 401);
-    assert.equal((await call('playback.getStatus', paired)).status, 200);
+    const pairedStatus = await call('playback.getStatus', paired);
+    assert.equal(pairedStatus.status, 200);
+    const { ageMs, ...spotifySample } = (await pairedStatus.json()).status.schedulerSpotify;
+    assert.deepEqual(spotifySample, schedulerSpotify);
+    assert.ok(ageMs >= 0);
+    const browserStatus = await call('playback.getStatus', access);
+    assert.equal(browserStatus.status, 200);
+    assert.equal((await browserStatus.json()).status.schedulerSpotify, undefined);
     const playlistRoute = 'playback.playlist?id=' + playlistId;
     assert.equal((await call(playlistRoute, access, 'POST')).status, 401);
     assert.equal((await call('playback.playlist?id=invalid', paired, 'POST')).status, 400);
@@ -435,8 +536,23 @@ describe('LAN Spotify remote', () => {
     const playback = (await changed.json()).status;
     assert.equal(playback.playing, true);
     assert.equal(playback.currentPlaylist, 'Selected music');
+    assert.equal(playback.playbackLabel, playbackLabel(true, false, 'Selected music'));
     assert.equal(playback.track, 'New track');
     assert.equal(playback.defaultPlaylist, 'Saved default');
+    const snapshot = async () => (await (await call('playback.getStatus', paired)).json()).status;
+    const other = { context: { uri: 'spotify:playlist:' + 'B'.repeat(22) }, playlistName: 'Afternoon mix',
+      device: { is_active: true } };
+    remote.updatePlayback({ ...other, is_playing: true });
+    assert.equal((await snapshot()).playbackLabel, 'Now playing: Afternoon mix');
+    remote.updatePlayback({ ...other, is_playing: false });
+    assert.equal((await snapshot()).playbackLabel, 'Paused: Afternoon mix');
+    remote.updatePlayback({ ...other, is_playing: true });
+    assert.equal((await snapshot()).playbackLabel, 'Now playing: Afternoon mix');
+    remote.updatePlayback({ ...other, device: { is_active: false }, is_playing: false });
+    assert.equal((await snapshot()).playbackLabel, 'No playlist playing');
+    assert.equal((await snapshot()).currentPlaylist, null);
+    remote.updatePlayback(null);
+    assert.equal((await snapshot()).playbackLabel, 'No playlist playing');
     dashboardUnavailable = true;
     const unavailable = await call('playback.getStatus', paired);
     assert.equal(unavailable.status, 503);
@@ -542,6 +658,13 @@ describe('LAN Spotify remote', () => {
     assert.doesNotMatch(remoteStyles, /[.]remote-playback[^}]*grid-template-columns/);
     assert.match(desktop, /<DashboardStatusUnit label="NEXT SCHEDULED ACTION"/);
     assert.match(remotePage, /<div class="status-unit"><label>NEXT SCHEDULED ACTION/);
+    assert.equal((remotePage.match(/class="status-line"><span class="round-icon"/g) || []).length, 3);
+    const badge = label => remotePage.split('<label>' + label + '</label>')[1].split('</svg>')[0];
+    assert.match(badge('CURRENT STATUS'), /<span class="round-icon"><svg\b[^>]*fill="#F1F4FB"/);
+    for (const label of ['PLAYBACK DEVICE', 'NEXT SCHEDULED ACTION']) {
+      assert.match(badge(label), /<span class="round-icon" style="background-color:#F1F4FB"><svg\b[^>]*fill="none"/);
+      assert.doesNotMatch(badge(label), /<svg\b[^>]*fill="#F1F4FB"/);
+    }
   });
 
   it('renders authenticated remote data and locks browser controls during active audio', async () => {
@@ -689,8 +812,9 @@ describe('LAN Spotify remote', () => {
     };
     const summary = remoteScheduleSummary(store, now);
     assert.deepEqual(summary.nextAction, {
-      title: 'TUE 24/11/2026 @ 11:00 AM', description: 'Morning music  |  end',
-      name: 'Morning music', at: new Date(2026, 10, 24, 11).toISOString(),
+      title: 'TUE 24/11/2026 @ 10:15 AM', description: 'Store announcement  |  Play announcement',
+      name: 'Store announcement', at: new Date(2026, 10, 24, 10, 15).toISOString(),
+      recurrence: 'Specific date', timeZone: 'Asia/Singapore',
     });
     assert.equal(summary.defaultPlaylist, 'Default music');
     assert.deepEqual(summary.todayPlaylists, ['Default music']);
@@ -722,10 +846,10 @@ describe('LAN Spotify remote', () => {
 
   it('uses the Scheduler display for starts, ends, recurring dates and no action in the host timezone', () => {
     const cases = [
-      { now: [2026, 10, 26, 8], title: 'THU 26/11/2026 @ 9:00 AM', description: 'Opening  |  start' },
-      { now: [2026, 10, 26, 16], title: 'THU 26/11/2026 @ 5:00 PM', description: 'Opening  |  end' },
-      { now: [2026, 10, 27, 0], title: 'FRI 27/11/2026 @ 1:00 AM', description: 'Overnight  |  end' },
-      { now: [2026, 10, 27, 2], title: 'FRI 27/11/2026 @ 9:00 AM', description: 'Opening  |  start' },
+      { now: [2026, 10, 26, 8], title: 'THU 26/11/2026 @ 9:00 AM', description: 'Opening  |  Start Spotify' },
+      { now: [2026, 10, 26, 16], title: 'THU 26/11/2026 @ 5:00 PM', description: 'Opening  |  Pause Spotify' },
+      { now: [2026, 10, 27, 0], title: 'FRI 27/11/2026 @ 1:00 AM', description: 'Overnight  |  Pause Spotify' },
+      { now: [2026, 10, 27, 2], title: 'FRI 27/11/2026 @ 9:00 AM', description: 'Opening  |  Start Spotify' },
     ];
     const schedules = [
       { id: 'overnight', name: 'Overnight', days: ['Thu'], start: '22:00', end: '01:00', enabled: true },
@@ -843,7 +967,7 @@ describe('LAN Spotify remote', () => {
     assert.equal((await request('/api/settings', { headers })).status, 404);
     assert.equal((await request('/api/schedules', { method: 'POST', headers })).status, 404);
     assert.equal((await request('/api/playlists', { method: 'POST', headers })).status, 404);
-    assert.deepEqual(await (await getStatus()).json(), { status: { ...dashboard, available: true, playing: false, track: 'Track  |  Artist', device: 'PC 2', deviceActive: true, volume: 45, supportsVolume: true, blocked: null } });
+    assert.deepEqual(await (await getStatus()).json(), { status: { ...dashboard, available: true, playing: false, playbackLabel: 'No playlist playing', track: 'Track  |  Artist', device: 'PC 2', deviceActive: true, volume: 45, supportsVolume: true, blocked: null } });
     dashboard.todayPlaylists = ['Updated playlist'];
     dashboard.nextAction.description = 'Morning  |  end';
     const updated = (await (await getStatus()).json()).status;
@@ -924,8 +1048,57 @@ describe('encrypted application backups', () => {
       ...(availableSpace === undefined ? {} : { availableSpace: async () => availableSpace }),
       getOverrides: async () => { const value = JSON.parse(await readFile(path.join(userData, 'scheduler-data.json'), 'utf8')); return { 'scheduler-data.json': Buffer.from(JSON.stringify({ ...value, logs: [] })) }; },
       validateSnapshot: (bytes, paths) => { const value = JSON.parse(bytes.toString()); for (const item of value.announcements || []) if (!paths.includes(`announcements/${item.file}`)) throw new Error('A referenced announcement audio file is missing.'); },
+      validateSecurityState: files => {
+        const pairings = files['lan-remote-pairings.json'] ? JSON.parse(files['lan-remote-pairings.json']) : [];
+        const certs = files['scheduler-certificates.json'] ? JSON.parse(files['scheduler-certificates.json']) : null;
+        const assignments = files['client-assignments.json'] ? JSON.parse(files['client-assignments.json']) : {};
+        assert.equal(!!files['scheduler-certificates.initialized'], !!certs);
+        const ids = new Set(Array.isArray(pairings) ? pairings.map(entry => entry.hash) : (pairings.devices || []).map(entry => entry.deviceId));
+        for (const cert of certs?.clients || []) assert.ok(ids.has(cert.deviceId), 'certificate must reference a backed up pairing');
+        for (const id of Object.keys(assignments)) assert.ok(ids.has(id), 'assignment must reference a backed up pairing');
+        const store = files['scheduler-data.json'] ? JSON.parse(files['scheduler-data.json']) : null;
+        for (const id of store?.settings?.systemAudioTargets || []) assert.ok(ids.has(id), 'system audio target must reference a backed up pairing');
+      },
+      validateCurrentSecurityState: files => {
+        assert.ok(files['scheduler-data.json'], 'current settings must be available');
+        assert.ok(files['scheduler-certificates.json'], 'current certificate state must be available');
+        assert.ok(files['scheduler-certificates.initialized'], 'current CA recovery marker must be available');
+      },
       validateStore: bytes => { const parsed = JSON.parse(bytes.toString()); assert.ok(Array.isArray(parsed.schedules)); }, log: async () => {} });
     return { base, userData, destination, saved, service: createService(), createService, encodeArchive };
+  };
+  const makeArchive = async (ctx, version, entries, name = `fixture-v${version}.twcbak`) => {
+    const files = Object.entries(entries).map(([filePath, value]) => ({ path: filePath, present: value !== null, size: value?.length || 0,
+      sha256: value === null ? null : crypto.createHash('sha256').update(value).digest('hex') }));
+    const manifest = Buffer.from(JSON.stringify({ formatVersion: version, appVersion: `fixture-${version}`, createdAt: new Date().toISOString(), files }));
+    const length = Buffer.alloc(4); length.writeUInt32BE(manifest.length);
+    const plain = Buffer.concat([length, manifest, ...Object.values(entries).filter(Boolean)]);
+    const archive = path.join(ctx.base, name); await writeFile(archive, ctx.encodeArchive(plain)); return archive;
+  };
+  const legacyArchive = async (ctx, data = ctx.saved, extra = {}) => {
+    const oldSingletons = ['scheduler-data.json', 'scheduler-runs.json', 'announcement-runs.json', 'quiet-playback-state.json', 'spotify-token.bin', 'google-business-token.bin', 'google-desktop-client.bin'];
+    const entries = {};
+    for (const name of oldSingletons) {
+      if (name === 'scheduler-data.json') entries[name] = Buffer.from(JSON.stringify(data));
+      else if (extra[name] !== undefined) entries[name] = extra[name];
+      else {
+        try { entries[name] = await readFile(path.join(ctx.userData, name)); } catch (error) { if (error.code !== 'ENOENT') throw error; entries[name] = null; }
+      }
+    }
+    for (const directory of ['announcements', 'advertisements', 'branding']) {
+      let names = []; try { names = await readdir(path.join(ctx.userData, directory)); } catch {}
+      for (const name of names) entries[`${directory}/${name}`] = await readFile(path.join(ctx.userData, directory, name));
+    }
+    return makeArchive(ctx, 1, { ...entries, ...extra });
+  };
+  const setSecurityState = async (ctx, deviceId, name = 'Current') => {
+    const pairing = [{ hash: deviceId, expires: Date.now() + 86_400_000, name }];
+    const certificates = { schemaVersion: 1, ca: { certificatePem: 'CA CERTIFICATE', encryptedPrivateKey: 'encrypted' }, server: { certificatePem: 'SERVER CERTIFICATE', encryptedPrivateKey: 'encrypted', identities: [], createdAt: new Date().toISOString() }, clients: [{ deviceId, fingerprint: 'a'.repeat(64), certificatePem: 'CLIENT CERTIFICATE', serialNumber: '1', notBefore: new Date().toISOString(), notAfter: new Date(Date.now() + 86_400_000).toISOString(), status: 'active', createdAt: new Date().toISOString(), lastRenewalAt: null, revokedAt: null }] };
+    await writeFile(path.join(ctx.userData, 'lan-remote-pairings.json'), JSON.stringify(pairing));
+    await writeFile(path.join(ctx.userData, 'scheduler-certificates.json'), JSON.stringify(certificates));
+    await writeFile(path.join(ctx.userData, 'scheduler-certificates.initialized'), 'initialized');
+    await writeFile(path.join(ctx.userData, 'client-assignments.json'), JSON.stringify({ [deviceId]: { announcements: [], advertisements: [] } }));
+    return { pairing, certificates };
   };
   it('creates a unique encrypted backup with settings, ledgers, audio, and branding but excludes application logs', async () => {
     const ctx = await setup();
@@ -941,6 +1114,144 @@ describe('encrypted application backups', () => {
       assert.equal(preview.appVersion, 'test-1.0');
       assert.ok(preview.categories.includes('Announcement audio'));
       assert.ok(preview.categories.includes('Scheduler and announcement history'));
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('backs up encrypted Scheduler certificate state together with its recovery marker', async () => {
+    const ctx = await setup();
+    try {
+      const before = await ctx.service.createBackup('manual', { force: true });
+      const beforePreview = await ctx.service.selectRestoreFile(async () => before.file);
+      await writeFile(path.join(ctx.userData, 'scheduler-certificates.json'), JSON.stringify({ encryptedKey: 'safeStorage ciphertext only' }));
+      await writeFile(path.join(ctx.userData, 'scheduler-certificates.initialized'), 'initialized');
+      const after = await ctx.service.createBackup('manual', { force: true });
+      const afterPreview = await ctx.service.selectRestoreFile(async () => after.file);
+      assert.equal(afterPreview.fileCount, beforePreview.fileCount + 2);
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('restores a complete format-2 archive as one security-state snapshot', async () => {
+    const ctx = await setup(), oldId = 'a'.repeat(64), newId = 'b'.repeat(64);
+    try {
+      await setSecurityState(ctx, oldId, 'Backup device');
+      const current = JSON.parse(await readFile(path.join(ctx.userData, 'scheduler-data.json'), 'utf8'));
+      current.settings.systemAudioTargets = [oldId];
+      await writeFile(path.join(ctx.userData, 'scheduler-data.json'), JSON.stringify(current));
+      const backup = await ctx.service.createBackup('manual', { force: true });
+      await setSecurityState(ctx, newId, 'Replacement device');
+      const changed = JSON.parse(await readFile(path.join(ctx.userData, 'scheduler-data.json'), 'utf8'));
+      changed.settings.pharmacyName = 'Changed'; changed.settings.systemAudioTargets = [newId];
+      await writeFile(path.join(ctx.userData, 'scheduler-data.json'), JSON.stringify(changed));
+      const selected = await ctx.service.selectRestoreFile(async () => backup.file);
+      assert.equal(selected.restoreKind, 'complete');
+      await ctx.service.restore(selected.token);
+      assert.deepEqual(JSON.parse(await readFile(path.join(ctx.userData, 'lan-remote-pairings.json'), 'utf8')).map(item => item.hash), [oldId]);
+      assert.deepEqual(Object.keys(JSON.parse(await readFile(path.join(ctx.userData, 'client-assignments.json'), 'utf8'))), [oldId]);
+      assert.deepEqual(JSON.parse(await readFile(path.join(ctx.userData, 'scheduler-data.json'), 'utf8')).settings.systemAudioTargets, [oldId]);
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('keeps later device revocations monotonic when restoring an older complete backup', async () => {
+    const ctx = await setup(), deviceId = 'e'.repeat(64);
+    try {
+      await setSecurityState(ctx, deviceId, 'Revoked after backup');
+      const backup = await ctx.service.createBackup('manual', { force: true });
+      const pairing = JSON.parse(await readFile(path.join(ctx.userData, 'lan-remote-pairings.json'), 'utf8'));
+      pairing[0].revoked = true;
+      await writeFile(path.join(ctx.userData, 'lan-remote-pairings.json'), JSON.stringify(pairing));
+      const certificates = JSON.parse(await readFile(path.join(ctx.userData, 'scheduler-certificates.json'), 'utf8'));
+      certificates.clients[0].status = 'revoked'; certificates.clients[0].revokedAt = new Date().toISOString();
+      await writeFile(path.join(ctx.userData, 'scheduler-certificates.json'), JSON.stringify(certificates));
+      const journal = { schemaVersion: 1, records: [{ operationId: crypto.randomBytes(16).toString('hex'), deviceId,
+        kind: 'admin-revocation', retrySecretHash: null, state: 'committed', createdAt: Date.now(), committedAt: Date.now() }] };
+      await writeFile(path.join(ctx.userData, 'device-revocation-journal.json'), JSON.stringify(journal));
+      const selected = await ctx.service.selectRestoreFile(async () => backup.file);
+      await ctx.service.restore(selected.token);
+      assert.equal(JSON.parse(await readFile(path.join(ctx.userData, 'lan-remote-pairings.json'), 'utf8'))[0].revoked, true);
+      assert.equal(JSON.parse(await readFile(path.join(ctx.userData, 'scheduler-certificates.json'), 'utf8')).clients[0].status, 'revoked');
+      assert.deepEqual(JSON.parse(await readFile(path.join(ctx.userData, 'device-revocation-journal.json'), 'utf8')), journal);
+      assert.deepEqual(Object.keys(JSON.parse(await readFile(path.join(ctx.userData, 'client-assignments.json'), 'utf8'))), [deviceId]);
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('creates and restores a complete backup with migrated stable Device IDs and separate authorization hashes', async () => {
+    const ctx = await setup(), oldId = 'a'.repeat(64), newId = 'b'.repeat(64), tokenHash = 'c'.repeat(64);
+    try {
+      await setSecurityState(ctx, oldId, 'Stable Client');
+      const savedData = JSON.parse(await readFile(path.join(ctx.userData, 'scheduler-data.json'), 'utf8'));
+      savedData.settings.systemAudioTargets = [oldId];
+      await writeFile(path.join(ctx.userData, 'scheduler-data.json'), JSON.stringify(savedData));
+      await writeFile(path.join(ctx.userData, 'lan-remote-pairings.json'), JSON.stringify({ schemaVersion: 2,
+        devices: [{ deviceId: oldId, name: 'Stable Client' }],
+        authorizations: [{ tokenHash, deviceId: oldId, expires: Date.now() + 100_000, revoked: false }] }));
+      const backup = await ctx.service.createBackup('manual', { force: true });
+      await setSecurityState(ctx, newId, 'Other Client');
+      await writeFile(path.join(ctx.userData, 'lan-remote-pairings.json'), JSON.stringify({ schemaVersion: 2,
+        devices: [{ deviceId: newId, name: 'Other Client' }],
+        authorizations: [{ tokenHash: 'd'.repeat(64), deviceId: newId, expires: Date.now() + 100_000, revoked: false }] }));
+      const changedData = JSON.parse(await readFile(path.join(ctx.userData, 'scheduler-data.json'), 'utf8'));
+      changedData.settings.systemAudioTargets = [newId];
+      await writeFile(path.join(ctx.userData, 'scheduler-data.json'), JSON.stringify(changedData));
+      const selected = await ctx.service.selectRestoreFile(async () => backup.file);
+      assert.equal(selected.restoreKind, 'complete');
+      await ctx.service.restore(selected.token);
+      const restored = JSON.parse(await readFile(path.join(ctx.userData, 'lan-remote-pairings.json'), 'utf8'));
+      assert.deepEqual(restored.devices.map(item => item.deviceId), [oldId]);
+      assert.deepEqual(restored.authorizations.map(item => [item.tokenHash, item.deviceId]), [[tokenHash, oldId]]);
+      assert.deepEqual(Object.keys(JSON.parse(await readFile(path.join(ctx.userData, 'client-assignments.json'), 'utf8'))), [oldId]);
+      assert.deepEqual(JSON.parse(await readFile(path.join(ctx.userData, 'scheduler-data.json'), 'utf8')).settings.systemAudioTargets, [oldId]);
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('restores a v1 legacy archive while preserving validated current security and system-audio targets', async () => {
+    const ctx = await setup(), deviceId = 'c'.repeat(64);
+    try {
+      await setSecurityState(ctx, deviceId);
+      const current = JSON.parse(await readFile(path.join(ctx.userData, 'scheduler-data.json'), 'utf8'));
+      current.settings.systemAudioEnabled = true; current.settings.systemAudioTargets = [deviceId];
+      await writeFile(path.join(ctx.userData, 'scheduler-data.json'), JSON.stringify(current));
+      const archiveData = { ...ctx.saved, settings: { pharmacyName: 'Legacy restore', systemAudioEnabled: false, systemAudioTargets: [] } };
+      const archive = await legacyArchive(ctx, archiveData);
+      const selected = await ctx.service.selectRestoreFile(async () => archive);
+      assert.equal(selected.restoreKind, 'legacy-application-data');
+      const result = await ctx.service.restore(selected.token);
+      assert.equal(result.restoreKind, 'legacy-application-data');
+      const restored = JSON.parse(await readFile(path.join(ctx.userData, 'scheduler-data.json'), 'utf8'));
+      assert.equal(restored.settings.pharmacyName, 'Legacy restore');
+      assert.equal(restored.settings.systemAudioEnabled, true);
+      assert.deepEqual(restored.settings.systemAudioTargets, [deviceId]);
+      assert.equal(JSON.parse(await readFile(path.join(ctx.userData, 'lan-remote-pairings.json'), 'utf8'))[0].hash, deviceId);
+      assert.equal(JSON.parse(await readFile(path.join(ctx.userData, 'lan-remote-pairings.json'), 'utf8'))[0].name, 'Current');
+      assert.equal(JSON.parse(await readFile(path.join(ctx.userData, 'scheduler-certificates.json'), 'utf8')).clients[0].deviceId, deviceId);
+      assert.ok(JSON.parse(await readFile(path.join(ctx.userData, 'client-assignments.json'), 'utf8'))[deviceId]);
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('rejects v1 archives carrying only certificate state as mixed-generation', async () => {
+    const ctx = await setup();
+    try {
+      const archive = await legacyArchive(ctx, ctx.saved, { 'scheduler-certificates.json': Buffer.from('{"schemaVersion":1,"clients":[]}') });
+      await assert.rejects(ctx.service.selectRestoreFile(async () => archive), /mixes legacy application data with security-state/i);
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('rejects v2 archives missing pairing or assignment manifest entries', async () => {
+    const ctx = await setup();
+    try {
+      const entries = { 'scheduler-data.json': Buffer.from(JSON.stringify(ctx.saved)), 'scheduler-certificates.json': null,
+        'scheduler-certificates.initialized': null, 'lan-remote-pairings.json': null, 'lan-remote-enabled': null };
+      const archive = await makeArchive(ctx, 2, entries);
+      await assert.rejects(ctx.service.selectRestoreFile(async () => archive), /incomplete|security state/i);
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('rejects inconsistent v2 certificate and pairing references without changing current security files', async () => {
+    const ctx = await setup(), currentId = 'd'.repeat(64), absentId = 'e'.repeat(64);
+    try {
+      await setSecurityState(ctx, currentId);
+      const before = await Promise.all(['scheduler-certificates.json', 'scheduler-certificates.initialized', 'lan-remote-pairings.json', 'client-assignments.json'].map(name => readFile(path.join(ctx.userData, name))));
+      const badCerts = { schemaVersion: 1, ca: {}, server: {}, clients: [{ deviceId: absentId, fingerprint: 'f'.repeat(64), status: 'active' }] };
+      const entries = { 'scheduler-data.json': Buffer.from(JSON.stringify(ctx.saved)), 'scheduler-certificates.json': Buffer.from(JSON.stringify(badCerts)),
+        'scheduler-certificates.initialized': Buffer.from('initialized'), 'lan-remote-pairings.json': Buffer.from(JSON.stringify([{ hash: currentId, expires: Date.now() + 1000 }])),
+        'client-assignments.json': Buffer.from('{}'), 'lan-remote-enabled': null,
+        [`announcements/${audioId}.mp3`]: await readFile(path.join(ctx.userData, 'announcements', `${audioId}.mp3`)),
+        [`branding/${audioId}.png`]: await readFile(path.join(ctx.userData, 'branding', `${audioId}.png`)) };
+      const archive = await makeArchive(ctx, 2, entries);
+      await assert.rejects(ctx.service.selectRestoreFile(async () => archive), /certificate.*pairing/i);
+      const after = await Promise.all(['scheduler-certificates.json', 'scheduler-certificates.initialized', 'lan-remote-pairings.json', 'client-assignments.json'].map(name => readFile(path.join(ctx.userData, name))));
+      for (let i = 0; i < before.length; i++) assert.deepEqual(after[i], before[i]);
     } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
   });
   it('validates, safety-backs up, and restores settings and referenced audio', async () => {
@@ -971,6 +1282,20 @@ describe('encrypted application backups', () => {
       await assert.rejects(ctx.service.selectRestoreFile(async () => corrupt), /authenticate|integrity|backup/i);
       const invalid = path.join(ctx.base, 'invalid.twcbak'); await writeFile(invalid, 'not a TWC backup');
       await assert.rejects(ctx.service.selectRestoreFile(async () => invalid), /backup archive|format/i);
+    } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
+  });
+  it('does not restore a different archive substituted after preview confirmation', async () => {
+    const ctx = await setup(), deviceId = '9'.repeat(64);
+    try {
+      await setSecurityState(ctx, deviceId);
+      const backup = await ctx.service.createBackup('manual', { force: true });
+      const selected = await ctx.service.selectRestoreFile(async () => backup.file);
+      const before = await Promise.all(['scheduler-certificates.json', 'scheduler-certificates.initialized', 'lan-remote-pairings.json', 'client-assignments.json'].map(name => readFile(path.join(ctx.userData, name))));
+      const alternate = await legacyArchive(ctx, { ...ctx.saved, settings: { pharmacyName: 'Substituted' } });
+      await writeFile(backup.file, await readFile(alternate));
+      await assert.rejects(ctx.service.restore(selected.token), /changed after confirmation/i);
+      const after = await Promise.all(['scheduler-certificates.json', 'scheduler-certificates.initialized', 'lan-remote-pairings.json', 'client-assignments.json'].map(name => readFile(path.join(ctx.userData, name))));
+      for (let i = 0; i < before.length; i++) assert.deepEqual(after[i], before[i]);
     } finally { await ctx.service.stop(); await rm(ctx.base, { recursive: true, force: true }); }
   });
   it('rejects authenticated archives with invalid manifest paths', async () => {
@@ -2362,7 +2687,7 @@ describe('Spotify authorization and API errors', () => {
   it('explains Spotify rate limits using Retry-After', () => assert.match(spotifyHttpError(429, '17'), /17 seconds/));
 });
 
-it('projects assigned announcements and advertisements in Scheduler time alongside Spotify', () => {
+it('projects configured announcements and advertisements regardless of Client playback assignments', () => {
   const now = new Date(2026, 10, 26, 8);
   const store = {
     settings: { schedulerEnabled: true },
@@ -2384,19 +2709,57 @@ it('projects assigned announcements and advertisements in Scheduler time alongsi
       { id: 'random', name: 'Random offers', days: ['Thu'], type: 'random', start: '08:00', end: '11:00', advertisementIds: ['ad'], enabled: true },
     ],
   };
-  const assignment = { announcements: ['assigned', 'holiday'], advertisements: ['repeat', 'random'] };
+  const assignment = { announcements: [], advertisements: [] };
   const randomTimes = new Map([['random', new Date(2026, 10, 26, 8, 45).getTime()]]);
   assert.deepEqual(clientUpcomingActions(store, assignment, randomTimes, now).map(action => [action.title, action.description, action.recurrence]), [
     ['THU 26/11/2026 @ 8:30 AM', 'Quiet Hours  |  Quiet Hours end', 'Thu'],
   ]);
-  const changed = clientUpcomingActions(store, { announcements: ['holiday'], advertisements: ['random'] }, randomTimes, new Date(2026, 10, 26, 8, 40));
-  assert.deepEqual(changed.map(action => action.description), ['Random offers  |  Play advertisement']);
+  const changed = clientUpcomingActions(store, assignment, randomTimes, new Date(2026, 10, 26, 8, 40));
+  assert.deepEqual(changed.map(action => action.description), ['Offers  |  Play advertisement']);
+  assert.equal(changed[0].recurrence, 'Thu  ·  Every 15 minutes');
   const afterAd = new Date(2026, 10, 26, 8, 46);
-  assert.deepEqual(clientUpcomingActions(store, { announcements: ['assigned'], advertisements: ['random'] }, randomTimes, afterAd)
-    .map(action => action.description), ['Opening announcement  |  Play announcement']);
-  assert.deepEqual(clientUpcomingActions(store, { announcements: [], advertisements: ['random'] }, randomTimes, afterAd)
-    .map(action => action.description), ['Morning music  |  Pause Spotify']);
-  assert.deepEqual(clientUpcomingActions({ ...store, schedules: [] }, { announcements: [], advertisements: [] }, randomTimes, now), []);
+  const clientAction = clientUpcomingActions(store, assignment, randomTimes, afterAd)[0];
+  assert.equal(clientAction.description, 'Offers  |  Play advertisement');
+  const mainAction = remoteScheduleSummary(store, afterAd, randomTimes).nextAction;
+  assert.deepEqual(clientAction, {
+    title: mainAction.title, description: mainAction.description, at: mainAction.at, recurrence: mainAction.recurrence,
+  });
+  const assignedAction = clientUpcomingActions(store, { announcements: ['assigned'], advertisements: ['repeat'] }, randomTimes, afterAd)[0];
+  assert.deepEqual(assignedAction, clientAction);
+  assert.deepEqual(clientUpcomingActions({ ...store, schedules: [] }, assignment, randomTimes, now)
+    .map(action => action.description), ['Offers  |  Play advertisement']);
+});
+
+it('selects the same earliest configured action for Main and Client dashboards', () => {
+  const now = new Date(2026, 10, 26, 8);
+  const store = {
+    settings: { schedulerEnabled: true },
+    schedules: [{ id: 'music', name: 'Morning music', days: ['Thu'], start: '09:00', end: '10:00', enabled: true }],
+    exceptions: [], playlists: [],
+    announcements: [{ id: 'announcement', enabled: true }],
+    announcementSchedules: [{ id: 'unassigned-announcement', name: 'Opening announcement', date: '2026-11-26', time: '08:15', announcementId: 'announcement', enabled: true }],
+    advertisements: [{ id: 'advertisement', enabled: true }],
+    advertisementSchedules: [{ id: 'unassigned-ad', name: 'Offers', type: 'weekly', days: ['Thu'], start: '08:00', end: '09:00', times: ['08:20'], advertisementIds: ['advertisement'], enabled: true }],
+  };
+  const assignment = { announcements: [], advertisements: [] };
+  const randomTimes = new Map();
+  const compare = (at, description) => {
+    const main = remoteScheduleSummary(store, at, randomTimes).nextAction;
+    const client = clientUpcomingActions(store, assignment, randomTimes, at)[0];
+    assert.equal(main.description, description);
+    assert.deepEqual(client, { title: main.title, description: main.description, at: main.at, recurrence: main.recurrence });
+  };
+
+  compare(now, 'Opening announcement  |  Play announcement');
+  store.announcementSchedules[0].time = '08:45';
+  compare(now, 'Offers  |  Play advertisement');
+  store.advertisementSchedules[0].enabled = false;
+  store.announcementSchedules[0].time = '09:15';
+  compare(now, 'Morning music  |  Start Spotify');
+  store.schedules = [{ id: 'quiet', name: 'Quiet Hours', days: ['Thu'], start: '08:01', end: '08:45', enabled: true, quiet: true }];
+  compare(now, 'Quiet Hours  |  Quiet Hours begin – Pause Spotify');
+  store.announcementSchedules[0].time = '08:00';
+  compare(now, 'Quiet Hours  |  Quiet Hours begin – Pause Spotify');
 });
 
 it('requires confirmation before changing playlists and keeps the saved Default Playlist', async () => {
@@ -2416,6 +2779,7 @@ it('requires confirmation before changing playlists and keeps the saved Default 
   };
   const id = 'A'.repeat(22);
   const status = { spotify: 'connected', available: true, playing: true, deviceActive: true, device: 'Connect',
+    playbackLabel: 'Now playing: Previous playlist',
     playlists: [{ id, name: 'Lunch music' }], defaultPlaylist: 'Saved default' };
   let refresh;
   let error;
@@ -2428,7 +2792,7 @@ it('requires confirmation before changing playlists and keeps the saved Default 
       if (options.method === 'POST') {
         commands.push(url);
         if (error) return { ok: false, status: 502, json: async () => ({ error }) };
-        return { ok: true, json: async () => ({ status: { ...status, currentPlaylist: 'Lunch music', track: 'New track' } }) };
+        return { ok: true, json: async () => ({ status: { ...status, playbackLabel: 'Now playing: Lunch music' } }) };
       }
       return { ok: true, json: async () => ({ status }) };
     },
@@ -2468,15 +2832,18 @@ it('requires confirmation before changing playlists and keeps the saved Default 
   await drawn();
   assert.deepEqual(commands, ['/api/playback.playlist?id=' + id]);
   assert.equal(element('default-playlist').textContent, 'Saved default');
-  assert.equal(element('current-playlist').textContent, 'Current playlist: Lunch music');
-  assert.equal(element('track').textContent, 'New track');
-  assert.match(element('playlist-feedback').textContent, /Now playing.*Lunch music/);
+  assert.equal(element('playback-summary').textContent, 'Now playing: Lunch music');
+  assert.equal(element('playback').textContent, 'Playing');
+  assert.equal(element('playlist-feedback').textContent, '');
+  const controls = remotePage.split('<section class="playback-controls remote-playback"')[1].split('</section>')[0];
+  assert.ok(controls.includes('id="playback-summary"'));
+  assert.doesNotMatch(remotePage, /id="current-playlist"/);
   choose();
   error = 'Spotify could not confirm playback.';
   submit();
   await drawn();
   assert.equal(element('playlist-feedback').textContent, error);
-  assert.equal(element('track').textContent, 'New track');
+  assert.equal(element('playback-summary').textContent, 'Now playing: Lunch music');
 });
 
 it('starts a Client-selected playlist on the active device and confirms the requested Spotify context', async () => {
@@ -2508,7 +2875,7 @@ it('checks the Spotify write guard again after refreshing authorization', async 
   assert.equal(requests, 1);
 });
 
-it('shows local Spotify state in the desktop dashboard even when Scheduler status disagrees', async () => {
+it('shows Scheduler Spotify status and clears the indicator when the sample is stale or disconnected', async () => {
   const nodes = new Map();
   const element = id => {
     if (!nodes.has(id)) nodes.set(id, { dataset: {}, setAttribute() {}, addEventListener(event, callback) { this[event] = callback; } });
@@ -2516,19 +2883,18 @@ it('shows local Spotify state in the desktop dashboard even when Scheduler statu
   };
   const timers = [];
   const settingsActions = [];
-  let opened = 0;
-  let local = { computerName: 'MSI', running: true, playback: 'Playing' };
-  const scheduler = { spotify: 'connected', spotifyRunning: false, playing: false, device: 'Scheduler device', deviceActive: true };
+  const scheduler = { spotify: 'connected', spotifyRunning: false, playing: false, device: 'Scheduler device', deviceActive: true, track: 'Fixture track',
+    schedulerSpotify: { computerName: 'SCHEDULER-PC', running: true, updatedAt: Date.now() - 3_600_000, ageMs: 0 },
+    playbackLabel: 'Paused: Morning mix' };
+  let online = true;
   const context = createContext(constants.DONT_CONTEXTIFY);
-  Object.defineProperty(context, 'localSpotify', {
-    value: { status: async () => local, open: async () => { opened++; } },
-  });
   Object.assign(context, {
     location: { pathname: '/controller' }, document: { getElementById: element }, AbortSignal,
     open: (...args) => settingsActions.push(args),
     fetch: async (url, options) => {
       assert.equal(url, '/api/playback.getStatus');
       assert.equal(options.method, 'GET');
+      if (!online) throw new Error('Offline');
       return { ok: true, json: async () => ({ status: scheduler }) };
     },
     setInterval(callback) { timers.push(callback); },
@@ -2541,21 +2907,48 @@ it('shows local Spotify state in the desktop dashboard even when Scheduler statu
   assert.notEqual(element('header-spotify-mark').hidden, true);
   element('connection-settings').click();
   assert.deepEqual(settingsActions, [['/controller/connection-settings', '_blank']]);
-  assert.equal(element('device').textContent, 'MSI');
-  assert.equal(element('device-status').textContent, 'Spotify is Open');
-  assert.equal(element('local-spotify-playback').textContent, 'Local playback: Playing');
-  local = { ...local, playback: 'Paused' };
+  assert.equal(element('device').textContent, 'SCHEDULER-PC');
+  assert.equal(element('playback').textContent, 'Paused');
+  assert.equal(element('track').textContent, 'Fixture track');
+  assert.equal(element('spotify-process-dot').className, 'spotify-status-dot is-open');
+  assert.doesNotMatch(remotePage, /id="(?:open-local-spotify|local-spotify-playback)"/);
+  assert.equal(element('playback-summary').textContent, 'Paused: Morning mix');
+  scheduler.playbackLabel = 'Now playing: Evening mix';
+  scheduler.playing = true;
   for (const callback of timers) callback();
   await drawn();
-  assert.equal(element('local-spotify-playback').textContent, 'Local playback: Paused');
+  assert.equal(element('playback').textContent, 'Playing');
+  assert.equal(element('playback-summary').textContent, 'Now playing: Evening mix');
 
-  local = { ...local, running: false, playback: 'Stopped' };
+  scheduler.schedulerSpotify.running = false;
   scheduler.spotifyRunning = true;
   for (const callback of timers) callback();
   await drawn();
   assert.equal(element('device-status').textContent, 'Spotify is Closed');
-  assert.equal(element('local-spotify-playback').textContent, 'Local playback: Stopped');
-  assert.equal(element('open-local-spotify').hidden, false);
-  await element('open-local-spotify').click();
-  assert.equal(opened, 1);
+  assert.equal(element('spotify-process-dot').className, 'spotify-status-dot is-closed');
+  assert.equal(element('playback-summary').textContent, 'Now playing: Evening mix');
+  scheduler.schedulerSpotify.running = true;
+  scheduler.schedulerSpotify.ageMs = 30_000;
+  timers[0]();
+  await drawn();
+  assert.equal(element('device-status').textContent, 'Spotify status unavailable.');
+  assert.equal(element('spotify-process-dot').hidden, true);
+  online = false;
+  timers[0]();
+  await drawn();
+  assert.match(element('playback-summary').textContent, /Last confirmed status; reconnecting/);
+  assert.equal(element('spotify-process-dot').hidden, true);
+  online = true;
+  scheduler.playbackLabel = 'No playlist playing';
+  scheduler.playing = false;
+  delete scheduler.schedulerSpotify;
+  timers[0]();
+  await drawn();
+  assert.equal(element('playback-summary').textContent, 'No playlist playing');
+  assert.equal(element('device-status').textContent, 'Spotify status unavailable.');
+  scheduler.schedulerSpotify = { computerName: 'SCHEDULER-PC', running: true, updatedAt: Date.now(), ageMs: 0 };
+  timers[0]();
+  await drawn();
+  assert.equal(element('device').textContent, 'SCHEDULER-PC');
+  assert.equal(element('device-status').textContent, 'Spotify is Open');
 });

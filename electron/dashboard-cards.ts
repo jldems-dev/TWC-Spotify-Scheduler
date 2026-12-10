@@ -1,13 +1,14 @@
 import { createElement, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 
-export function DashboardStatusUnit({ label, icon: Icon, iconClass, size, fill, children }: {
-  label: string; icon: LucideIcon; iconClass: string; size?: number; fill?: string; children: ReactNode;
+export function DashboardStatusUnit({ label, icon: Icon, fill, iconFill, children }: {
+  label: string; icon: LucideIcon; fill?: string; iconFill?: string; children: ReactNode;
 }) {
   return createElement("div", { className: "status-unit" },
     createElement("label", null, label),
     createElement("div", { className: "status-line" },
-      createElement("span", { className: iconClass }, createElement(Icon, { size, fill, "aria-hidden": true })),
+      createElement("span", { className: "round-icon", style: fill ? { backgroundColor: fill } : undefined },
+        createElement(Icon, { fill: iconFill ?? "none", "aria-hidden": true })),
       createElement("div", null, children),
     ),
   );

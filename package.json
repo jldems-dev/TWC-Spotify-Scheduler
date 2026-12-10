@@ -1,6 +1,6 @@
 {
   "name": "twc-stafford-music-scheduler",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "description": "TWC Stafford Music Scheduler desktop app",
   "main": "dist-electron/main.js",
   "author": "TWC Stafford",
@@ -11,17 +11,21 @@
     "build:electron": "tsc -p electron/tsconfig.json",
     "build": "tsc -b && vite --configLoader runner build && tsc -p electron/tsconfig.json",
     "preview": "vite preview",
-    "test": "tsc -p electron/tsconfig.json && node --test src/schedule.test.mjs remote-client.test.cjs",
+    "test": "tsc -p electron/tsconfig.json && node --test src/schedule.test.mjs spotify-desktop.test.cjs remote-client.test.cjs certificate-lifecycle.test.cjs release-notes.test.cjs",
+    "test:certificate-packages": "node verify-certificate-packages.cjs",
     "package:remote:win": "electron-builder --config remote-client/builder.cjs --win nsis --x64 --publish never",
-    "package:win": "npm run build && electron-builder --win nsis", 
+    "package:win": "npm run build && electron-builder --win nsis",
     "release:win": "npm run package:win -- --publish never",
-    "release": "node release.js"
+    "release": "node release.js",
+    "2pbuild": "npm run package:win && npm run package:remote:win"
   },
   "dependencies": {
+    "@peculiar/x509": "2.2.0",
     "electron-updater": "6.8.12",
     "lucide-react": "^0.468.0",
     "react": "^18.3.1",
-    "react-dom": "^18.3.1"
+    "react-dom": "^18.3.1",
+    "reflect-metadata": "0.2.2"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
@@ -50,9 +54,13 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
+      "electron/system-audio-capture.html",
+      "electron/system-audio-capture.js",
+      "electron/system-audio-worklet.js",
       "src/schedule.mjs",
       "remote-client/date-format.mjs",
       "remote-client/audio-service.cjs",
+      "remote-client/release-notes.cjs",
       "package.json"
     ],
     "win": {
@@ -78,7 +86,7 @@
   "overrides": {
     "minimatch": "11.0.1",
     "glob@7": {
-      "minimatch": "3.1.5"
+      "minimatch": "3.1.5"  
     },
     "filelist@1": {
       "minimatch": "5.1.9"

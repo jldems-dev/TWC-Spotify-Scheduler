@@ -8,6 +8,8 @@
   "private": true,
   "license": "UNLICENSED",
   "dependencies": {
-    "electron-updater": "6.8.12"
+    "@peculiar/x509": "2.2.0",
+    "electron-updater": "6.8.12",
+    "reflect-metadata": "0.2.2"
   }
 }

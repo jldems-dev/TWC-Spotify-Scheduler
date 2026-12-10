@@ -544,9 +544,6 @@ svg {
   width: 25px;
   height: 25px;
 }
-.blue-icon {
-  background: #edf2ff;
-}
 .playback-controls {
   display: grid;
   grid-template-columns: auto minmax(220px, 1fr);
@@ -1919,6 +1916,21 @@ svg {
 }
 .settings-advanced summary { color: #34435a; cursor: pointer; font-weight: 500; }
 .settings-advanced[open] summary { margin-bottom: 8px; }
+.form-surface .client-download-panel h4 {
+  margin: 12px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.form-surface .client-download-panel :is(ol, ul) {
+  margin: 0;
+  padding-inline-start: 22px;
+  color: #52647f;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.client-download-panel li + li { margin-block-start: 4px; }
+.form-surface .client-download-panel a { color: var(--brand-purple); font-weight: 500; }
 .form-surface .settings-detail-row {
   display: flex;
   flex-wrap: wrap;
@@ -1931,6 +1943,76 @@ svg {
 .settings-detail-row > div:first-child { display: grid; justify-items: start; gap: 4px; min-width: 0; font-size: 13px; }
 .settings-detail-row > div:first-child > span:not(.settings-status) { color: #52647f; }
 .settings-detail-row .settings-actions { margin: 0; }
+.certificate-enrollment-fingerprint { font-family: inherit; }
+.certificate-enrollment-client {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.certificate-enrollment-client strong { font-weight: 600; }
+.certificate-enrollment-expiration { color: #52647f; }
+.system-audio-control .system-audio-toggle { margin: 0; }
+.system-audio-toggle input[role="switch"] {
+  appearance: none;
+  display: grid;
+  align-items: center;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  padding: 2px;
+  border: 1px solid #778ba7;
+  border-radius: 20px;
+  background: #778ba7;
+  cursor: pointer;
+}
+.system-audio-toggle input[role="switch"]::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+}
+.system-audio-toggle input[role="switch"]:checked { background: #1664cf; border-color: #1664cf; }
+.system-audio-toggle input[role="switch"]:checked::before { justify-self: end; }
+.system-audio-toggle input[role="switch"]:disabled { opacity: .55; cursor: not-allowed; }
+.form-surface .system-audio-mixer { justify-content: flex-start; }
+.system-audio-mixer small { flex: 1 1 250px; }
+.system-audio-recipients {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 8px 0 0;
+  padding: 0;
+  border: 0;
+}
+.system-audio-recipients legend { margin-bottom: 6px; color: #34435a; font-size: 13px; font-weight: 600; }
+.form-surface .system-audio-recipient {
+  justify-content: flex-start;
+  padding: 8px 12px;
+  border: 1px solid #e2e8f1;
+  border-radius: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.form-surface .system-audio-recipient.selected { background: #f1f5fb; border-color: #aac4e8; }
+.system-audio-client { display: grid; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.system-audio-diagnostics summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.system-audio-diagnostics summary::-webkit-details-marker { display: none; }
+.system-audio-diagnostics[open] summary svg { transform: rotate(90deg); }
+.system-audio-diagnostic-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  gap: 12px 18px;
+  color: #52647f;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.system-audio-diagnostic-groups h4 { margin: 0 0 4px; color: #34435a; }
 .form-surface .settings-status {
   display: inline-flex;
   align-items: baseline;
@@ -2028,6 +2110,13 @@ svg {
 .audio-edit-dialog:not([open]) { display: none; }
 .audio-edit-dialog::backdrop { background: #10203b55; }
 .audio-edit-dialog .dialog-head { margin-bottom: 12px; }
+.release-notes-dialog { width: min(590px, calc(100vw - 32px)); max-height: calc(100dvh - 40px); overflow: auto; overflow-wrap: anywhere; }
+.release-notes-dialog:not([open]) { display: none; }
+.release-notes-dialog::backdrop { background: #10203b55; }
+.release-notes-dialog label { display: grid; gap: 4px; margin-block: 14px; }
+.release-notes-dialog h3, .release-notes-dialog h4 { margin-bottom: 4px; }
+.release-notes-dialog article p { white-space: pre-line; }
+.release-notes-dialog ul { margin-block: 4px; padding-inline-start: 24px; }
 @media (max-width: 640px) {
   .audio-manager-panel .audio-file-info { flex-basis: 100%; }
   .audio-manager-panel .audio-row-actions { flex: 1 1 100%; }

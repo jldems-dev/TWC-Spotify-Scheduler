@@ -37,7 +37,11 @@ export class ClientAudioQueue {
   }
 
   wait(token: string, version: number, signal: AbortSignal) {
-    const device = this.devices.get(deviceId(token));
+    return this.waitForDevice(deviceId(token), version, signal);
+  }
+
+  waitForDevice(id: string, version: number, signal: AbortSignal) {
+    const device = this.devices.get(id);
     if (!device || device.version !== version || device.wake || signal.aborted) return Promise.resolve();
     return new Promise<void>(resolve => {
       const done = () => {
@@ -53,7 +57,11 @@ export class ClientAudioQueue {
   }
 
   markSent(token: string, session: string, at: number) {
-    const job = this.devices.get(deviceId(token))?.job;
+    return this.markSentForDevice(deviceId(token), session, at);
+  }
+
+  markSentForDevice(id: string, session: string, at: number) {
+    const job = this.devices.get(id)?.job;
     if (job?.id === session) job.sentAt ??= at;
   }
 
@@ -80,7 +88,10 @@ export class ClientAudioQueue {
   }
 
   poll(token: string, address: string, reportId: string | null, phase: string | null, started = false, timing?: AudioTiming, rtt?: number) {
-    const key = deviceId(token);
+    return this.pollForDevice(deviceId(token), address, reportId, phase, started, timing, rtt);
+  }
+
+  pollForDevice(key: string, address: string, reportId: string | null, phase: string | null, started = false, timing?: AudioTiming, rtt?: number) {
     let device = this.devices.get(key);
     if (!device) {
       if (this.devices.size >= 32) {
@@ -166,7 +177,11 @@ export class ClientAudioQueue {
   }
 
   claim(token: string, session: string) {
-    const device = this.devices.get(deviceId(token));
+    return this.claimForDevice(deviceId(token), session);
+  }
+
+  claimForDevice(id: string, session: string) {
+    const device = this.devices.get(id);
     if (!device) return null;
     this.expire(device);
     const job = device.job;
@@ -184,7 +199,7 @@ export class ClientAudioQueue {
   }
 
   revoke(token: string) {
-    this.revokeId(deviceId(token));
+    return this.revokeId(deviceId(token));
   }
 
   revokeId(id: string) {

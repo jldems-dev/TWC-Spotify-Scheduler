@@ -255,13 +255,18 @@ function createClientAudio({ createPlayer, request = fetch, now = Date.now, cont
   return { connect, poll, status: () => current?.phase ?? "Idle" };
 }
 
-function createElectronPlayer(BrowserWindow) {
+function createAudioWindow(BrowserWindow) {
   const player = new BrowserWindow({ show: false, webPreferences: {
     sandbox: true, contextIsolation: true, nodeIntegration: false,
     backgroundThrottling: false, autoplayPolicy: "no-user-gesture-required",
   } });
   player.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   player.webContents.on("will-navigate", event => event.preventDefault());
+  return player;
+}
+
+function createElectronPlayer(BrowserWindow) {
+  const player = createAudioWindow(BrowserWindow);
   let level = 100;
   return {
     async prepare(source, volume) {
@@ -308,4 +313,4 @@ function createElectronPlayer(BrowserWindow) {
   };
 }
 
-module.exports = { createClientAudio, createElectronPlayer };
+module.exports = { createClientAudio, createElectronPlayer, createAudioWindow };

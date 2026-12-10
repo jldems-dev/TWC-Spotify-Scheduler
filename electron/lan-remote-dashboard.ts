@@ -1,5 +1,4 @@
-import { dashboardNextAction, formatLocalDateTime, localDateKey, nextScheduledAction } from "../src/schedule.mjs";
-import { formatSpecialHoursName } from "../remote-client/date-format.mjs";
+import { dashboardNextAction } from "../src/schedule.mjs";
 import { activeQuietSchedules, boundariesBetween, scheduleExceptionFor, scheduledAt, type ScheduledEntry, type ScheduleException } from "./scheduler";
 
 type DashboardStore = {
@@ -7,8 +6,11 @@ type DashboardStore = {
   schedules: (ScheduledEntry & { playlistName?: string })[];
   exceptions: (ScheduleException & { playlistName?: string })[];
   playlists: { id: string; name: string; tracks?: number }[];
+  announcements?: { id: string; enabled: boolean }[];
+  advertisements?: { id: string; enabled: boolean }[];
+  announcementSchedules?: any[];
+  advertisementSchedules?: AdvertisementSchedule[];
 };
-import { announcementOccursOn } from "./announcement-service";
 import type { AdvertisementSchedule } from "./advertisement-schedule";
 import { schedulerTimeZone, synchronizedExceptions, type Assignment } from "./client-sync";
 
@@ -31,95 +33,30 @@ export function remotePlaybackBlock(activity: Activity, quiet: boolean) {
   return quiet ? "Spotify controls are unavailable during Quiet Hours." : null;
 }
 
-const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const clockMinute = (time: string) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
-const dateAt = (day: Date, minute: number) => new Date(day.getFullYear(), day.getMonth(), day.getDate(), 0, minute);
-const recurrence = (schedule: { days?: string[]; dates?: string[]; date?: string; repeat?: string }) => {
-  if (schedule.date) {
-    const day = weekdays[new Date(schedule.date + "T00:00:00").getDay()];
-    return { daily: "Daily", weekly: day ? "Weekly on " + day : "Weekly", monthly: "Monthly", yearly: "Yearly" }[schedule.repeat ?? ""] ?? "Specific date";
-  }
-  if (schedule.dates?.length) return "Specific dates";
-  return schedule.days?.join(", ") ?? "";
-};
-
 export function clientUpcomingActions(store: ClientDashboardStore, assignment: Assignment, randomTimes: ReadonlyMap<string, number>, now: Date) {
   if (store.settings.schedulerEnabled !== true) return [];
-  const actions: UpcomingAction[] = [];
-  const project = (schedule: { name: string; days?: string[]; date?: string; repeat?: string }, at: Date, action: string) => ({
-    title: formatLocalDateTime(at), description: formatSpecialHoursName(name(schedule.name)) + "  |  " + action, at: at.toISOString(), recurrence: recurrence(schedule),
+  void assignment; // Dashboard visibility is independent from playback assignment.
+  const action = dashboardNextAction(store.settings, store.schedules, store.exceptions, now, {
+    announcementSchedules: store.announcementSchedules || [],
+    advertisementSchedules: store.advertisementSchedules || [],
+    announcements: store.announcements || [],
+    advertisements: store.advertisements || [],
+    randomTimes,
+    timeZone: schedulerTimeZone(store.settings),
   });
-  const music = nextScheduledAction(store.schedules, now, store.exceptions);
-  if (music) {
-    const action = music.schedule.quiet
-      ? music.boundary === "start" ? "Quiet Hours begin ? Pause Spotify" : "Quiet Hours end"
-      : music.boundary === "start" ? "Start Spotify" : "Pause Spotify";
-    actions.push(project(music.schedule, music.at, action +
-      (!store.settings.defaultPlaylist && music.exception?.type === "replace" ? "  |  date replacement" : "")));
-  }
-
-  const quiet = store.schedules.filter(schedule => schedule.quiet);
-  const holidays = new Set(store.exceptions.filter(item => item.type === "skip" && !item.scheduleId).map(item => item.date));
-  const available = (at: Date) => at > now && !holidays.has(localDateKey(at)) && !activeQuietSchedules(quiet, at).length;
-  const enabledAnnouncements = new Set(store.announcements.filter(item => item.enabled).map(item => item.id));
-  const enabledAdvertisements = new Set(store.advertisements.filter(item => item.enabled).map(item => item.id));
-  let announcement: UpcomingAction | undefined;
-  for (const schedule of store.announcementSchedules) {
-    if (!schedule.enabled || !assignment.announcements.includes(schedule.id)) continue;
-    const anchor = schedule.date ? new Date(schedule.date + "T00:00:00") : dayAt(now);
-    const first = anchor > now ? anchor : dayAt(now);
-    const horizon = schedule.date ? schedule.repeat === "yearly" ? 3654 : 1 : 14;
-    for (let offset = 0; offset < horizon; offset++) {
-      const day = dayAt(first, offset);
-      if (announcement && day.toISOString() >= announcement.at) break;
-      if (!announcementOccursOn(schedule, day)) continue;
-      const candidates: [string, string, string][] = schedule.date
-        ? [[schedule.time, schedule.announcementId, "Play announcement"]]
-        : [[schedule.start, schedule.firstAnnouncementId, "Play start announcement"],
-          [schedule.end, schedule.secondAnnouncementId, "Play end announcement"]];
-      for (const [clock, id, action] of candidates) {
-        if (!enabledAnnouncements.has(id) || !clock) continue;
-        const at = dateAt(day, clockMinute(clock));
-        if (available(at) && (!announcement || at.toISOString() < announcement.at)) announcement = project(schedule, at, action);
-      }
-    }
-  }
-  if (announcement) actions.push(announcement);
-
-  let advertisement: UpcomingAction | undefined;
-  for (const schedule of store.advertisementSchedules) {
-    if (!schedule.enabled || !assignment.advertisements.includes(schedule.id) ||
-        !schedule.advertisementIds.some(id => enabledAdvertisements.has(id))) continue;
-    let next: Date | undefined;
-    const start = clockMinute(schedule.start), end = clockMinute(schedule.end);
-    if (schedule.type === "random") {
-      const planned = randomTimes.get(schedule.id);
-      if (planned) {
-        const at = new Date(planned);
-        const minute = at.getHours() * 60 + at.getMinutes();
-        if (schedule.days.includes(weekdays[at.getDay()]) && minute >= start && minute < end && available(at)) next = at;
-      }
-    } else {
-      const times = schedule.type === "weekly" ? schedule.times.map(clockMinute).sort((a, b) => a - b) : [];
-      if (schedule.type === "repeat") {
-        const interval = schedule.repeatIntervalMinutes ?? 0;
-        if (interval <= 0) continue;
-        for (let minute = start; minute < end; minute += interval) times.push(minute);
-      }
-      for (let offset = 0; offset < 14 && !next; offset++) {
-        const day = dayAt(now, offset);
-        if (schedule.days.includes(weekdays[day.getDay()])) next = times.map(minute => dateAt(day, minute)).find(available);
-      }
-    }
-    if (next && (!advertisement || next.toISOString() < advertisement.at)) advertisement = project(schedule, next, "Play advertisement");
-  }
-  if (advertisement) actions.push(advertisement);
-  return actions.sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).slice(0, 1);
+  return action.at ? [{ title: action.title, description: action.description, at: action.at, recurrence: action.recurrence }] : [];
 }
 
-export function remoteScheduleSummary(store: DashboardStore, now = new Date()) {
+export function remoteScheduleSummary(store: DashboardStore, now = new Date(), randomTimes: ReadonlyMap<string, number> = new Map()) {
   const schedulerEnabled = store.settings.schedulerEnabled === true;
-  const nextAction = dashboardNextAction(store.settings, store.schedules, store.exceptions, now);
+  const nextAction = dashboardNextAction(store.settings, store.schedules, store.exceptions, now, {
+    announcementSchedules: store.announcementSchedules || [],
+    advertisementSchedules: store.advertisementSchedules || [],
+    announcements: store.announcements || [],
+    advertisements: store.advertisements || [],
+    randomTimes,
+    timeZone: schedulerTimeZone(store.settings),
+  });
   const defaultList = store.playlists.find(item => item.id === store.settings.defaultPlaylist);
   const playlistName = (id: unknown) => name(store.playlists.find(item => item.id === id)?.name);
   const today = dayAt(now);

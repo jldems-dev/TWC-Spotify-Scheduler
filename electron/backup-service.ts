@@ -5,12 +5,16 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { once } from "node:events";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { DeviceRevocationJournal, type RevocationRecord } from "./device-revocation";
 
 const MAGIC = Buffer.from("TWCSBKP1");
-const FORMAT_VERSION = 1;
+const FORMAT_VERSION = 2;
 const MAX_FILES = 5000;
 const MAX_TOTAL_BYTES = 5 * 1024 * 1024 * 1024;
-const SINGLETONS = ["scheduler-data.json", "scheduler-runs.json", "announcement-runs.json", "quiet-playback-state.json", "spotify-token.bin", "google-business-token.bin", "google-desktop-client.bin"];
+// Pairing, assignment, and certificate state are one recovery unit. Include the
+// CA initialization marker as well as the encrypted certificate store so a
+// restore cannot silently create a replacement Scheduler identity.
+const SINGLETONS = ["scheduler-data.json", "scheduler-runs.json", "announcement-runs.json", "quiet-playback-state.json", "spotify-token.bin", "google-business-token.bin", "google-desktop-client.bin", "scheduler-certificates.json", "scheduler-certificates.initialized", "lan-remote-pairings.json", "client-assignments.json", "lan-remote-enabled", "bootstrap-enrollment-requests.json", "bootstrap-activation.json", "device-revocation-journal.json"];
 const mediaPath = /^(announcements|advertisements)\/[\w-]{36}\.(mp3|wav)$/;
 const brandingPath = /^branding\/[\w-]{36}(?:-(?:256|128|64|32))?\.(?:png|jpe?g|webp)$/i;
 const DEFAULT_DAILY_TIME = "02:00";
@@ -20,7 +24,7 @@ const configDefaults = (defaultDirectory: string) => ({ enabled: false, frequenc
 export type BackupHistoryItem = { file: string; createdAt: string; appVersion: string; size: number; status: "complete" | "failed"; reason?: string; reasonType?: string };
 export type BackupSettings = ReturnType<typeof configDefaults>;
 export type BackupStatus = { settings: BackupSettings; busy: boolean; progress: { stage: string; percent: number; message: string } | null; lastError: string | null };
-export type BackupPreview = { token: string; createdAt: string; appVersion: string; fileCount: number; totalBytes: number; categories: string[] };
+export type BackupPreview = { token: string; createdAt: string; appVersion: string; fileCount: number; totalBytes: number; categories: string[]; restoreKind: "complete" | "legacy-application-data" };
 type Manifest = { formatVersion: number; appVersion: string; createdAt: string; files: { path: string; present: boolean; size: number; sha256: string | null }[] };
 type FileSource = { relative: string; source?: string; buffer?: Buffer; present: boolean; size: number; sha256: string | null };
 type Dependencies = {
@@ -33,6 +37,8 @@ type Dependencies = {
   getOverrides?: () => Promise<Record<string, Buffer>>;
   validateStore?: (bytes: Buffer) => void;
   validateSnapshot?: (bytes: Buffer, includedPaths: string[]) => void;
+  validateSecurityState?: (files: Record<string, Buffer>) => void;
+  validateCurrentSecurityState?: (files: Record<string, Buffer>) => void;
   availableSpace?: (directory: string) => Promise<number | null>;
   log: (level: "info" | "warn" | "error", message: string) => Promise<unknown> | unknown;
   onStatus?: (status: BackupStatus) => void;
@@ -70,7 +76,7 @@ export class BackupService {
   private busy = false;
   private progress: BackupStatus["progress"] = null;
   private lastError: string | null = null;
-  private selections = new Map<string, { file: string; preview: BackupPreview; expires: number }>();
+  private selections = new Map<string, { file: string; preview: BackupPreview; restoreKind: BackupPreview["restoreKind"]; sha256: string; expires: number }>();
   private restoringFile: string | null = null;
   private operationPromise: Promise<unknown> | null = null;
   private settingsWrite = Promise.resolve();
@@ -211,6 +217,14 @@ export class BackupService {
     if (out.length > MAX_FILES || out.reduce((sum, entry) => sum + entry.size, 0) > MAX_TOTAL_BYTES) throw new Error("Application data exceeds the supported backup size of 5 GB.");
     const storeBytes = overrides["scheduler-data.json"] || await fs.readFile(path.join(this.deps.userData, "scheduler-data.json"));
     this.deps.validateSnapshot?.(storeBytes, out.filter(item => item.present).map(item => item.relative));
+    if (this.deps.validateSecurityState) {
+      const state: Record<string, Buffer> = {};
+      for (const name of ["scheduler-data.json", "scheduler-certificates.json", "scheduler-certificates.initialized", "lan-remote-pairings.json", "client-assignments.json", "bootstrap-enrollment-requests.json", "bootstrap-activation.json", "device-revocation-journal.json"]) {
+        const item = out.find(entry => entry.relative === name);
+        if (item?.present) state[name] = item.buffer ?? await fs.readFile(item.source!);
+      }
+      this.deps.validateSecurityState(state);
+    }
     return out.sort((a, b) => a.relative.localeCompare(b.relative));
   }
   private async createBackupInternal(reason: string, options: { force?: boolean; destination?: string }) {
@@ -365,15 +379,24 @@ export class BackupService {
     } finally { await plain.close(); }
   }
   private validateManifest(manifest: Manifest, plainSize: number, manifestLength: number) {
-    if (!manifest || manifest.formatVersion !== FORMAT_VERSION || typeof manifest.appVersion !== "string" || typeof manifest.createdAt !== "string" || !Number.isFinite(Date.parse(manifest.createdAt)) || !Array.isArray(manifest.files) || manifest.files.length < 1 || manifest.files.length > MAX_FILES) throw new Error("Unsupported or invalid backup manifest.");
+    if (!manifest || ![1, FORMAT_VERSION].includes(manifest.formatVersion) || typeof manifest.appVersion !== "string" || typeof manifest.createdAt !== "string" || !Number.isFinite(Date.parse(manifest.createdAt)) || !Array.isArray(manifest.files) || manifest.files.length < 1 || manifest.files.length > MAX_FILES) throw new Error("Unsupported or invalid backup manifest.");
     const seen = new Set<string>(); let total = 0;
     for (const file of manifest.files) {
       if (!file || !isAllowedRelative(file.path) || seen.has(file.path) || typeof file.present !== "boolean" || !safeNumber(file.size, MAX_TOTAL_BYTES) || (file.present ? !/^[a-f0-9]{64}$/.test(file.sha256 || "") : file.size !== 0 || file.sha256 !== null)) throw new Error("Backup manifest contains an invalid file entry.");
       if (file.present) total += file.size; seen.add(file.path);
     }
-    if (!seen.has("scheduler-data.json") || !manifest.files.some(file => file.path === "scheduler-data.json" && file.present) || total > MAX_TOTAL_BYTES || 4 + manifestLength + total !== plainSize) throw new Error("Backup manifest is incomplete or does not match its contents.");
+    const legacyStateFiles = ["scheduler-certificates.json", "scheduler-certificates.initialized", "lan-remote-pairings.json", "client-assignments.json", "lan-remote-enabled"];
+    const oldSingletons = ["scheduler-data.json", "scheduler-runs.json", "announcement-runs.json", "quiet-playback-state.json", "spotify-token.bin", "google-business-token.bin", "google-desktop-client.bin"];
+    const mixedLegacy = manifest.formatVersion === 1 && legacyStateFiles.some(name => seen.has(name));
+    const incompleteV2 = manifest.formatVersion === FORMAT_VERSION && legacyStateFiles.some(name => !seen.has(name));
+    const incompleteLegacy = manifest.formatVersion === 1 && oldSingletons.some(name => !seen.has(name));
+    if (!seen.has("scheduler-data.json") || !manifest.files.some(file => file.path === "scheduler-data.json" && file.present) ||
+        mixedLegacy || incompleteV2 || incompleteLegacy || total > MAX_TOTAL_BYTES || 4 + manifestLength + total !== plainSize)
+      throw new Error(mixedLegacy
+        ? "This version-1 archive mixes legacy application data with security-state files and cannot be restored safely."
+        : "Backup manifest is incomplete or does not match its contents. Security state cannot be partially restored.");
   }
-  private async verifyContents(archive: string, stageDirectory?: string): Promise<{ manifest: Manifest; preview: Omit<BackupPreview, "token"> }> {
+  private async verifyContents(archive: string, stageDirectory?: string): Promise<{ manifest: Manifest; restoreKind: BackupPreview["restoreKind"]; preview: Omit<BackupPreview, "token"> }> {
     const temp = path.join(this.deps.userData, `.twc-backup-verify-${crypto.randomUUID()}.tmp`);
     const stage = stageDirectory ? path.join(stageDirectory, "files") : null;
     if (stage) await fs.mkdir(stage, { recursive: true });
@@ -383,6 +406,7 @@ export class BackupService {
       // JSON string length can differ from serialized length if whitespace or escaping differs. Re-read the actual prefix length.
       const manifestLength = (await readExactly(plain, 4, 0)).readUInt32BE(); offset = 4 + manifestLength;
       const hash = crypto.createHash;
+      const securityState: Record<string, Buffer> = {};
       try {
         for (let index = 0; index < manifest.files.length; index++) {
           const file = manifest.files[index]; if (!file.present) continue;
@@ -397,16 +421,22 @@ export class BackupService {
             }
           } finally { await out?.close(); }
           const actual = fileHash.digest("hex"); if (remaining !== 0 || actual !== file.sha256) throw new Error(`Backup integrity check failed for ${file.path}.`);
-          if (file.path === "scheduler-data.json" && stage) {
-            const bytes = await fs.readFile(target!);
+          if (["scheduler-data.json", "scheduler-certificates.json", "scheduler-certificates.initialized", "lan-remote-pairings.json", "client-assignments.json", "bootstrap-enrollment-requests.json", "bootstrap-activation.json", "device-revocation-journal.json"].includes(file.path)) {
+            if (file.size > 16 * 1024 * 1024) throw new Error(`Security state file is too large to validate: ${file.path}.`);
+            securityState[file.path] = await readExactly(plain, file.size, offset);
+          }
+          if (file.path === "scheduler-data.json") {
+            const bytes = stage ? await fs.readFile(target!) : securityState[file.path];
             this.deps.validateStore?.(bytes);
             this.deps.validateSnapshot?.(bytes, manifest.files.filter(item => item.present).map(item => item.path));
           }
           offset += file.size; this.setProgress("validating", 10 + 80 * ((index + 1) / manifest.files.length), `Verifying ${file.path}…`);
         }
       } finally { await plain.close(); }
+      const restoreKind = manifest.formatVersion === 1 ? "legacy-application-data" as const : "complete" as const;
+      if (restoreKind === "complete") this.deps.validateSecurityState?.(securityState);
       const totalBytes = manifest.files.reduce((sum, file) => sum + file.size, 0);
-      return { manifest, preview: { createdAt: manifest.createdAt, appVersion: manifest.appVersion, fileCount: manifest.files.filter(file => file.present).length, totalBytes, categories: [...new Set(manifest.files.filter(file => file.present).map(file => file.path.split("/")[0] === "scheduler-data.json" ? "Settings and schedules" : file.path.split("/")[0] === "scheduler-runs.json" || file.path.split("/")[0] === "announcement-runs.json" ? "Scheduler and announcement history" : file.path.split("/")[0] === "quiet-playback-state.json" ? "Quiet Hours state" : file.path.split("/")[0] === "spotify-token.bin" || file.path.split("/")[0].startsWith("google-") ? "Encrypted account connections" : file.path.split("/")[0] === "branding" ? "Branding" : file.path.split("/")[0] === "announcements" ? "Announcement audio" : "Advertisement audio"))] } };
+      return { manifest, restoreKind, preview: { createdAt: manifest.createdAt, appVersion: manifest.appVersion, fileCount: manifest.files.filter(file => file.present).length, totalBytes, restoreKind, categories: [...new Set(manifest.files.filter(file => file.present).map(file => file.path.split("/")[0] === "scheduler-data.json" ? "Settings and schedules" : file.path.split("/")[0] === "scheduler-runs.json" || file.path.split("/")[0] === "announcement-runs.json" ? "Scheduler and announcement history" : file.path.split("/")[0] === "quiet-playback-state.json" ? "Quiet Hours state" : file.path.split("/")[0] === "spotify-token.bin" || file.path.split("/")[0].startsWith("google-") ? "Encrypted account connections" : file.path.split("/")[0] === "branding" ? "Branding" : file.path.split("/")[0] === "announcements" ? "Announcement audio" : "Advertisement audio"))] } };
     } finally { await fs.unlink(temp).catch(() => undefined); }
   }
   private async verifyArchive(file: string) { await this.verifyContents(file); }
@@ -416,13 +446,20 @@ export class BackupService {
     if (this.stopping || this.busy) throw new Error("Wait for the current backup operation to finish first.");
     this.busy = true; this.setProgress("validating", 1, "Validating selected backup…");
     try {
+      const before = await hashFile(selected);
       const result = await this.verifyContents(selected);
+      const after = await hashFile(selected);
+      if (before.sha256 !== after.sha256) throw new Error("The selected backup changed while it was being verified. Select it again.");
       const token = crypto.randomUUID(); const preview: BackupPreview = { token, ...result.preview };
-      this.selections.set(token, { file: path.resolve(selected), preview, expires: Date.now() + 10 * 60_000 });
+      this.selections.set(token, { file: path.resolve(selected), preview, restoreKind: result.restoreKind, sha256: after.sha256, expires: Date.now() + 10 * 60_000 });
       await this.deps.log("info", `Backup validation passed for ${path.basename(selected)} (${preview.fileCount} entries).`);
       return preview;
     } catch (error) { await this.deps.log("error", `Backup validation failed: ${String(error)}`); throw error; }
     finally { this.busy = false; this.progress = null; this.publish(); }
+  }
+  selectedRestoreKind(token: string): BackupPreview["restoreKind"] | null {
+    const selection = this.selections.get(token);
+    return selection && selection.expires >= Date.now() ? selection.restoreKind : null;
   }
   async restore(token: string, prepare?: () => Promise<unknown>) {
     if (this.stopping) throw new Error("The application is shutting down; restore could not start.");
@@ -430,22 +467,28 @@ export class BackupService {
     if (typeof token !== "string" || !/^[\w-]{36}$/.test(token)) throw new Error("Select a valid backup first.");
     const selection = this.selections.get(token); this.selections.delete(token);
     if (!selection || selection.expires < Date.now()) throw new Error("The backup selection expired. Select it again.");
+    if ((await hashFile(selection.file)).sha256 !== selection.sha256) throw new Error("The selected backup changed after confirmation. Select and verify it again.");
     this.busy = true; this.lastError = null; this.restoringFile = selection.file; this.publish();
     const work = (async () => {
       await prepare?.();
-      const result = await this.restoreInternal(selection.file);
+      const result = await this.restoreInternal(selection.file, selection.restoreKind, selection.sha256);
       this.restoringFile = null;
       await this.cleanRetention(selection.file).catch(error => this.deps.log("warn", `Backup retention cleanup failed: ${String(error)}`));
       return result;
     })().finally(() => { this.restoringFile = null; this.busy = false; this.progress = null; this.operationPromise = null; this.publish(); });
     this.operationPromise = work; return work;
   }
-  private async restoreInternal(archive: string) {
+  private async restoreInternal(archive: string, restoreKind: BackupPreview["restoreKind"], expectedArchiveHash: string) {
     const transactionId = crypto.randomUUID(); const txDir = path.join(this.deps.userData, `.twc-restore-${transactionId}`); const stageDir = path.join(txDir, "stage");
     this.setProgress("validating", 2, "Rechecking backup integrity…");
     await this.deps.log("info", `Restore started from ${path.basename(archive)}.`);
     try {
-      const { manifest } = await this.verifyContents(archive, stageDir);
+      const verified = await this.verifyContents(archive, stageDir);
+      if (verified.restoreKind !== restoreKind || (await hashFile(archive)).sha256 !== expectedArchiveHash)
+        throw new Error("The selected backup changed after confirmation. No files were restored.");
+      const { manifest } = verified;
+      if (restoreKind === "legacy-application-data") await this.preserveCurrentSecurityAndAudio(path.join(stageDir, "files"), manifest);
+      await this.mergeCurrentRevocationJournal(path.join(stageDir, "files"), manifest);
       this.setProgress("safety-backup", 92, "Creating a safety backup of current data…");
       await this.createBackupInternal("pre-restore", { force: true });
       const journalEntries: { relative: string; existed: boolean }[] = [];
@@ -474,10 +517,140 @@ export class BackupService {
       await fs.rm(txDir, { recursive: true, force: true });
       await this.deps.log("info", `Restore completed from ${path.basename(archive)}; ${manifest.files.length} managed entries processed.`);
       this.setProgress("complete", 100, "Restore completed. The application will restart.");
-      return { createdAt: manifest.createdAt, appVersion: manifest.appVersion, fileCount: manifest.files.filter(file => file.present).length };
+      return { createdAt: manifest.createdAt, appVersion: manifest.appVersion, fileCount: manifest.files.filter(file => file.present).length, restoreKind };
     } catch (error) {
       await this.rollbackTransaction(txDir).catch(rollbackError => this.deps.log("error", `Restore rollback failed; recovery will be retried on next startup: ${String(rollbackError)}`));
       this.lastError = String(error); await this.deps.log("error", `Restore failed and recovery was attempted: ${String(error)}`); throw error;
+    }
+  }
+  private async preserveCurrentSecurityAndAudio(stage: string, manifest: Manifest) {
+    if (!this.deps.validateSecurityState) throw new Error("Legacy restore is unavailable because current Scheduler security state cannot be validated.");
+    const current: Record<string, Buffer> = {};
+    for (const name of ["scheduler-data.json", "scheduler-certificates.json", "scheduler-certificates.initialized", "lan-remote-pairings.json", "client-assignments.json", "bootstrap-enrollment-requests.json", "bootstrap-activation.json", "device-revocation-journal.json"]) {
+      try { current[name] = await fs.readFile(path.join(this.deps.userData, name)); }
+      catch (error: any) { if (error?.code !== "ENOENT") throw error; }
+    }
+    if (!current["scheduler-data.json"]) throw new Error("Legacy restore stopped because current Scheduler settings are unavailable.");
+    this.deps.validateSecurityState(current);
+    this.deps.validateCurrentSecurityState?.(current);
+    const currentStore = JSON.parse(current["scheduler-data.json"].toString("utf8"));
+    const restoreFile = path.join(stage, "scheduler-data.json");
+    const restoredStore = JSON.parse(await fs.readFile(restoreFile, "utf8"));
+    if (!currentStore.settings || typeof currentStore.settings !== "object" || !restoredStore.settings || typeof restoredStore.settings !== "object")
+      throw new Error("Legacy restore contains invalid settings; current security state was not changed.");
+    for (const key of ["systemAudioEnabled", "systemAudioTargets"]) {
+      if (Object.prototype.hasOwnProperty.call(currentStore.settings, key)) restoredStore.settings[key] = currentStore.settings[key];
+      else delete restoredStore.settings[key];
+    }
+    const merged = Buffer.from(JSON.stringify(restoredStore, null, 2), "utf8");
+    this.deps.validateStore?.(merged);
+    this.deps.validateSnapshot?.(merged, manifest.files.filter(file => file.present).map(file => file.path));
+    current["scheduler-data.json"] = merged;
+    this.deps.validateSecurityState(current);
+    this.deps.validateCurrentSecurityState?.(current);
+    await fs.writeFile(restoreFile, merged, { flag: "w", mode: 0o600 });
+  }
+  private async mergeCurrentRevocationJournal(stage: string, manifest: Manifest) {
+    const relative = "device-revocation-journal.json";
+    const empty = { schemaVersion: 1, records: [] as any[] };
+    let current: any = empty, archived: any = empty;
+    try { current = JSON.parse(await fs.readFile(path.join(this.deps.userData, relative), "utf8")); }
+    catch (error: any) { if (error?.code !== "ENOENT") throw new Error("Current revocation history cannot be read; restore stopped safely."); }
+    const entry = manifest.files.find(file => file.path === relative);
+    if (entry?.present) {
+      try { archived = JSON.parse(await fs.readFile(path.join(stage, relative), "utf8")); }
+      catch { throw new Error("Backup revocation history is invalid; restore stopped safely."); }
+    }
+    try {
+      current = DeviceRevocationJournal.validateSnapshot(current);
+      archived = DeviceRevocationJournal.validateSnapshot(archived);
+    } catch {
+      throw new Error("Current or backup revocation history is inconsistent; restore stopped safely.");
+    }
+    const records = new Map<string, RevocationRecord>();
+    for (const item of [...archived.records, ...current.records] as RevocationRecord[]) {
+      const prior = records.get(item.operationId);
+      const previous = prior?.restoration;
+      const incoming = item.restoration;
+      if (prior && (prior.deviceId !== item.deviceId || prior.kind !== item.kind || prior.retrySecretHash !== item.retrySecretHash ||
+          prior.disposition !== item.disposition || previous && incoming && (previous.action !== incoming.action ||
+            previous.requestedAt !== incoming.requestedAt || previous.requestId && incoming.requestId && previous.requestId !== incoming.requestId ||
+            previous.action === "admin-unrevoke" && incoming.action === "admin-unrevoke" && previous.fingerprint !== incoming.fingerprint)))
+        throw new Error("Revocation histories conflict; restore stopped without replacing security state.");
+      if (!prior || item.state === "committed") records.set(item.operationId, { ...item });
+    }
+    const mergedRecords = [...records.values()];
+    const latest = new Map(mergedRecords.map(record => [record.deviceId, record]));
+    const archivedLatest = new Map<string, RevocationRecord>(archived.records.map((record: RevocationRecord) => [record.deviceId, record]));
+    const blocked = new Set(mergedRecords.filter(record =>
+      record.kind === "client-forget" || record.disposition || record.state === "pending").map(record => record.deviceId));
+    const reconciliations = [...latest.values()].map(record => {
+      const archivedRecord = archivedLatest.get(record.deviceId);
+      const restoration = record.restoration;
+      const matches = !blocked.has(record.deviceId) && !!restoration?.requestId && archivedRecord?.operationId === record.operationId &&
+        archivedRecord.restoration?.requestId === restoration.requestId &&
+        archivedRecord.restoration.completedAt === restoration.completedAt;
+      return { record, completed: matches && restoration.completedAt !== null, stagedRequest: matches ? restoration.requestId : null };
+    });
+    const writeStagedJson = async (name: string, value: unknown) => {
+      const bytes = Buffer.from(JSON.stringify(value));
+      await fs.writeFile(path.join(stage, name), bytes, { mode: 0o600 });
+      let item = manifest.files.find(file => file.path === name);
+      if (!item) { item = { path: name, present: true, size: bytes.length, sha256: null }; manifest.files.push(item); }
+      Object.assign(item, { present: true, size: bytes.length, sha256: crypto.createHash("sha256").update(bytes).digest("hex") });
+    };
+    if (manifest.files.some(file => file.path === "lan-remote-pairings.json" && file.present)) {
+      const name = "lan-remote-pairings.json";
+      let pairings: any;
+      try { pairings = JSON.parse(await fs.readFile(path.join(stage, name), "utf8")); }
+      catch { throw new Error("Backup pairing state cannot be reconciled with revocation history."); }
+      for (const { record, completed, stagedRequest } of reconciliations) {
+        if (Array.isArray(pairings)) {
+          for (const auth of pairings) if (auth.hash === record.deviceId) auth.revoked = true;
+        } else if (pairings?.schemaVersion === 2) {
+          const authorizations = (pairings.authorizations || []).filter((item: any) => item.deviceId === record.deviceId);
+          const anchor = stagedRequest ? authorizations.findIndex((item: any) => item.enrollmentRequestId === stagedRequest) : -1;
+          for (const [index, auth] of authorizations.entries())
+            if (anchor < 0 || index < anchor || (!completed && index !== anchor)) auth.revoked = true;
+        }
+      }
+      await writeStagedJson(name, pairings);
+    }
+    if (manifest.files.some(file => file.path === "scheduler-certificates.json" && file.present)) {
+      const name = "scheduler-certificates.json";
+      let certificates: any;
+      try { certificates = JSON.parse(await fs.readFile(path.join(stage, name), "utf8")); }
+      catch { throw new Error("Backup certificate state cannot be reconciled with revocation history."); }
+      for (const { record, completed, stagedRequest } of reconciliations) {
+        const credentials = (certificates?.clients || []).filter((item: any) => item.deviceId === record.deviceId);
+        const anchor = stagedRequest ? credentials.findIndex((item: any) => item.enrollmentRequestId === stagedRequest) : -1;
+        for (const [index, certificate] of credentials.entries()) {
+          if (certificate.status === "revoked" || (anchor >= 0 && (index === anchor || completed && index > anchor))) continue;
+          certificate.status = "revoked"; certificate.revokedAt ||= new Date(record.createdAt).toISOString();
+        }
+      }
+      await writeStagedJson(name, certificates);
+    }
+    const bytes = Buffer.from(JSON.stringify({ schemaVersion: 1, records: mergedRecords }));
+    const target = path.join(stage, relative); await fs.mkdir(path.dirname(target), { recursive: true });
+    await fs.writeFile(target, bytes, { mode: 0o600 });
+    const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+    if (entry) Object.assign(entry, { present: true, size: bytes.length, sha256 });
+    else manifest.files.push({ path: relative, present: true, size: bytes.length, sha256 });
+    if (this.deps.validateSecurityState) {
+      const names = ["scheduler-data.json", "scheduler-certificates.json", "scheduler-certificates.initialized", "lan-remote-pairings.json",
+        "client-assignments.json", "bootstrap-enrollment-requests.json", "bootstrap-activation.json", relative];
+      const security: Record<string, Buffer> = {};
+      for (const name of names) {
+        const file = manifest.files.find(item => item.path === name);
+        if (file?.present) security[name] = await fs.readFile(path.join(stage, name));
+        else if (file) continue;
+        else {
+          try { security[name] = await fs.readFile(path.join(this.deps.userData, name)); }
+          catch (error: any) { if (error?.code !== "ENOENT") throw error; }
+        }
+      }
+      this.deps.validateSecurityState(security);
     }
   }
   private async assertSafeParents(target: string) {

@@ -211,7 +211,9 @@ export class ClientSync {
     return info;
   }
   manifest(token: string) {
-    const device = contentHash(token);
+    return this.manifestForDevice(contentHash(token));
+  }
+  manifestForDevice(device: string) {
     const now = this.deps.now?.() ?? Date.now();
     const hour = Math.floor(now / 3_600_000) * 3_600_000;
     const key = this.change + ":" + Math.floor(now / minuteMs);
@@ -245,17 +247,22 @@ export class ClientSync {
     return { ...payload, version: contentHash(encoded) };
   }
   async file(token: string, hash: string) {
-    const manifest = await this.manifest(token);
+    return this.fileForDevice(contentHash(token), hash);
+  }
+  async fileForDevice(device: string, hash: string) {
+    const manifest = await this.manifestForDevice(device);
     const asset = manifest.assets.find(item => item.sha256 === hash);
     if (!asset) return null;
     const source = await this.deps.readAudio(asset.kind, asset.id);
     return contentHash(source.bytes) === hash ? source : null;
   }
   async report(token: string, id: string, phase: string, at: number, kind: AudioKind) {
-    const device = contentHash(token);
+    return this.reportForDevice(contentHash(token), id, phase, at, kind);
+  }
+  async reportForDevice(device: string, id: string, phase: string, at: number, kind: AudioKind) {
     if (phase === "Starting" && this.deps.schedulerDispatch) throw new Error("This Client must update to receive Scheduler playback commands.");
     if (phase === "Starting") {
-      const manifest = await this.manifest(token);
+      const manifest = await this.manifestForDevice(device);
       const event = manifest.plan.find(item => item.id === id && item.at === at && item.kind === kind);
       const now = this.deps.now?.() ?? Date.now();
       const limit = manifest.settings.missedSchedulePolicy === "latest-within-5-minutes" ? 300_000 : 60_000;

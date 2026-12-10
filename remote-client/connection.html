@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'none'; base-uri 'none'">
   <title>TWC Spotify Client</title>
-  <link rel="stylesheet" href="connection.css">
   <link rel="stylesheet" href="../assets/client-modal.css">
+  <link rel="stylesheet" href="connection.css">
   <script src="connection.js" defer></script>
 </head>
 <body>
@@ -30,23 +30,49 @@
       <div id="dashboard-connection-card" class="dashboard-connection-card" data-online="false">
         <i class="connection-dot" aria-hidden="true"></i>
         <div class="dashboard-connection-label">
-          <b id="dashboard-connection-status" role="status">Disconnected</b>
-          <span>LAN remote</span>
+          <b id="dashboard-connection-status" role="status">Main Scheduler offline</b>
+          <span id="connection-mode">Not connected</span>
         </div>
         <img class="spotify-mark" src="../assets/spotify.png" alt="" width="40" height="40">
       </div>
     </div>
   </header>
   <main class="connection-content">
+  <section id="scheduler-offline" class="scheduler-offline" aria-labelledby="scheduler-offline-title" hidden>
+    <div class="scheduler-offline-icon">
+      <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m3 3 18 18M9 5a15 15 0 0 1 13 3M2 8a15 15 0 0 1 3-2m9 4a10 10 0 0 1 5 2M5 12a10 10 0 0 1 4-2m-1 6a6 6 0 0 1 6-1m-2 5h.01"/>
+      </svg>
+    </div>
+    <h2 id="scheduler-offline-title">Connection Lost</h2>
+    <p class="scheduler-offline-subtitle">Waiting for Admin Scheduler</p>
+    <p>The Main Scheduler is unavailable. The Client will reconnect automatically.</p>
+    <p id="scheduler-offline-progress" class="scheduler-offline-progress" role="status">Reconnecting...</p>
+    <p id="scheduler-last-contact" class="note" hidden></p>
+  </section>
   <section id="connection-panel" class="connection-panel" aria-labelledby="connection-title">
     <div class="connection-panel-heading">
-      <h2 id="connection-title">Connection Settings</h2>
+      <div>
+        <h2 id="connection-title">Settings</h2>
+        <p class="settings-description">Manage this Client’s connection to the Main Scheduler, audio stream, and updates.</p>
+      </div>
       <button id="close-settings" class="secondary subtle" type="button" title="Close connection settings" aria-label="Close connection settings" hidden>
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
       </button>
     </div>
     <p id="connection-detail" class="note" role="status" hidden></p>
-    <form id="server-form" hidden>
+    <div id="client-settings-tabs" class="client-settings-tabs" role="tablist" aria-label="Settings sections">
+      <button id="settings-tab-connection" type="button" role="tab" aria-selected="true" aria-controls="settings-panel-connection" tabindex="0">Connection</button>
+      <button id="settings-tab-security" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-security" tabindex="-1">Security</button>
+      <button id="settings-tab-audio" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-audio" tabindex="-1">System Audio</button>
+      <button id="settings-tab-updates" type="button" role="tab" aria-selected="false" aria-controls="settings-panel-updates" tabindex="-1">Updates</button>
+    </div>
+    <div id="settings-panel-connection" class="client-settings-section">
+    <form id="server-form" class="client-settings-card" hidden aria-label="Scheduler connection">
+      <div class="client-settings-card-heading">
+        <h3>Scheduler Connection</h3>
+      <p>Secure enrollment is the default for a new Client. Legacy HTTP pairing is available for older Scheduler setups.</p>
+      </div>
       <label for="schedulers">Nearby Schedulers</label>
       <select id="schedulers" aria-describedby="discovery-status">
         <option value="">Select a Scheduler</option>
@@ -54,32 +80,109 @@
       <p id="discovery-status" class="note" role="status"></p>
       <button id="scan" class="secondary subtle" type="button">Search Again</button>
       <label for="server">Scheduler Server Address</label>
-      <input id="server" maxlength="64" placeholder="192.168.1.20:38942" spellcheck="false" autocomplete="off" aria-describedby="server-help" required>
-      <p id="server-help" class="note">Find the address in the Scheduler’s LAN Remote settings.</p>
+      <input id="server" maxlength="64" placeholder="192.168.1.20" spellcheck="false" autocomplete="off" aria-describedby="server-help" required>
+      <p id="server-help" class="note">Select the Scheduler or enter its LAN IPv4 address. Secure enrollment uses HTTPS port 38945; enrolled operations use mTLS port 38944.</p>
+      <p id="bootstrap-address" class="note" role="status">Secure enrollment endpoint: select a Scheduler.</p>
       <p id="pairing" role="status" hidden>Pending approval. Ask the Scheduler Admin to match code <strong id="pairing-code"></strong> in LAN Remote settings. The code expires in two minutes.</p>
       <div class="connection-actions">
-        <button id="connect" type="submit" class="primary">Connect</button>
+        <button id="connect" type="submit" class="primary">Request Secure Enrollment</button>
+        <button id="legacy-connect" type="button" class="secondary subtle" aria-describedby="legacy-pairing-warning">Legacy Pairing</button>
         <button id="open-sync" type="button" class="secondary subtle">Sync Status</button>
         <button id="forget" class="secondary subtle" type="button" hidden>Forget Scheduler</button>
       </div>
+      <p id="legacy-pairing-warning" class="note">Legacy Pairing uses unencrypted HTTP on port 38942 for older Scheduler installations.</p>
+      <p id="certificate-bootstrap-state" class="note" role="status" hidden></p>
     </form>
-    <section id="client-update" aria-labelledby="update-title" hidden>
-      <h3 id="update-title">Updates</h3>
+    </div>
+    <div id="settings-panel-security" class="client-settings-section">
+    <section class="client-settings-card" aria-labelledby="certificate-title">
+      <div class="client-settings-card-heading"><h3 id="certificate-title">Secure Scheduler Enrollment</h3><p>Verify the Scheduler CA fingerprint before secure enrollment. Secure operations use mTLS after Admin approval and certificate activation.</p></div>
+      <p id="certificate-state" role="status">Checking certificate status…</p>
+      <p id="certificate-fingerprint" class="note"></p>
+      <details>
+        <summary>Enrollment diagnostics</summary>
+        <p id="enrollment-diagnostics" class="note"></p>
+        <p id="enrollment-next-action" class="note"></p>
+      </details>
+      <div class="connection-actions">
+        <button id="certificate-trust" class="secondary subtle" type="button">Import Scheduler Trust File</button>
+        <button id="certificate-bootstrap" class="primary" type="button" hidden>Secure enrollment status</button>
+      <button id="recover-new-identity" class="danger" type="button" hidden>Recover with a New Device ID</button>
+      </div>
+      <p id="certificate-error" class="note" role="alert" hidden></p>
+    </section>
+    </div>
+    <div id="settings-panel-audio" class="client-settings-section">
+    <section class="client-settings-card" aria-labelledby="live-audio-title">
+      <div class="client-settings-card-heading">
+      <h3 id="live-audio-title">System Audio</h3>
+      <p>Control the live audio stream received from the Main Scheduler.</p>
+      </div>
+      <p id="live-audio-status" role="status">Idle</p>
+      <label for="live-audio-volume">Live stream volume</label>
+      <input id="live-audio-volume" type="range" min="0" max="100" value="100">
+      <details>
+        <summary>Stream diagnostics</summary>
+        <label for="live-audio-target">Starting buffer</label>
+        <select id="live-audio-target">
+          <option value="80">80 ms</option>
+          <option value="100" selected>100 ms</option>
+          <option value="120">120 ms</option>
+        </select>
+        <p id="live-audio-format"></p>
+        <p id="live-audio-buffer"></p>
+        <p id="live-audio-frames"></p>
+        <p id="live-audio-recovery"></p>
+        <p id="live-audio-error" role="status" hidden></p>
+      </details>
+    </section>
+    </div>
+    <div id="settings-panel-updates" class="client-settings-section">
+    <section id="client-update" class="client-settings-card" aria-labelledby="update-title" hidden>
+      <div class="client-settings-card-heading">
+      <h3 id="update-title">Application Updates</h3>
+      <p>Check for and install updates for TWC Spotify Client.</p>
+      </div>
       <p>Installed Client version <strong id="update-installed"></strong></p>
       <p>Latest available version <strong id="update-latest"></strong></p>
       <p id="update-status" role="status"></p>
-      <details id="update-release" hidden>
-        <summary>Release notes</summary>
-        <p id="update-notes"></p>
-      </details>
       <progress id="update-progress" aria-label="Update download progress" max="100" hidden></progress>
       <div class="connection-actions">
         <button id="update-check" class="secondary subtle" type="button">Check for Updates</button>
         <button id="update-action" class="primary" type="button" hidden></button>
+        <button id="open-release-notes" class="secondary subtle" type="button">What's New</button>
       </div>
     </section>
+    </div>
   </section>
   </main>
+  <dialog id="release-notes-dialog" class="remote-playlist-dialog" aria-labelledby="release-notes-title">
+    <h2 id="release-notes-title">What's New</h2>
+    <p id="release-notes-app">TWC Spotify Client</p>
+    <label id="release-notes-choice" hidden>Release version
+      <select id="release-notes-version"></select>
+    </label>
+    <p id="release-notes-status" role="status"></p>
+    <article id="release-notes-content"></article>
+    <div class="connection-actions">
+      <button id="close-release-notes" class="secondary subtle" type="button">Close</button>
+    </div>
+  </dialog>
+  <dialog id="trust-verification-dialog" aria-labelledby="trust-verification-title">
+    <form id="trust-verification-form">
+      <h2 id="trust-verification-title">Verify Scheduler Identity</h2>
+      <p>Read the fingerprint below, then obtain the Scheduler CA fingerprint directly from the Main Scheduler screen through a separate trusted channel (for example, in person or by a known secure phone call). Do not use a fingerprint from this file or the same file-transfer channel.</p>
+      <p>Fingerprint calculated by this Client:</p>
+      <strong id="trust-calculated-fingerprint" class="trust-fingerprint"></strong>
+      <label for="trust-independent-fingerprint">Enter the fingerprint shown on the Main Scheduler</label>
+      <input id="trust-independent-fingerprint" name="fingerprint" type="text" inputmode="text" autocomplete="off" autocapitalize="off" spellcheck="false" minlength="64" maxlength="64" pattern="[a-f0-9]{64}" required>
+      <p id="trust-verification-error" class="note" role="alert" hidden></p>
+      <div class="connection-actions">
+        <button id="trust-cancel" class="secondary subtle" type="button">Cancel</button>
+        <button class="primary" type="submit">Verify and Trust Scheduler</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="connection-dialog" aria-labelledby="connection-title"></dialog>
 </body>
 </html>

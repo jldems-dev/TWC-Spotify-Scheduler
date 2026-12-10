@@ -16,6 +16,7 @@ import {
 import { autoUpdater, type ProgressInfo, type UpdateInfo } from "electron-updater";
 import { formatCalendarDate } from "../remote-client/date-format.mjs";
 import { authorizeSpotify } from "./spotify-oauth";
+import { readSystemAudioPreference, SystemAudio } from "./system-audio";
 import path from "node:path";
 import fs from "node:fs/promises";
 import http from "node:http";
@@ -30,8 +31,13 @@ import { announcementEventsAt, AnnouncementService, type AnnouncementServiceStat
 import { BackupService, type BackupStatus } from "./backup-service";
 import { advertisementInWindow, fixedAdvertisementDue, normalizeAdvertisementSchedule } from "./advertisement-schedule";
 import { RendererAudioActivity } from "./active-audio";
-import { LanRemote } from "./lan-remote";
+import { findLanNetwork, LanRemote, type SchedulerSpotifyStatus } from "./lan-remote";
 import { LanPairings } from "./lan-pairing";
+import { DeviceIdentityMigration } from "./device-identity-migration";
+import { BootstrapEnrollments, LanBootstrapListener } from "./lan-bootstrap";
+import { BootstrapActivation, canAwaitBootstrapRegistration } from "./bootstrap-activation";
+import { DeviceRevocationJournal, deviceRevocationApplies, hasRestorationBlocker, type RestorationEligibility } from "./device-revocation";
+import { SchedulerCertificateLifecycle, certificateFingerprint } from "./certificate-lifecycle";
 import { ClientSpotifyCoordination } from "./client-spotify-coordination";
 import { clientBlocked, ClientSync, synchronizedPlaylists, type Assignment } from "./client-sync";
 import { audioId, audioLimit, ClientAudioQueue, type AudioPreparation, type AudioKind } from "./client-audio";
@@ -48,7 +54,11 @@ import {
   shouldLaunchSpotifyDesktop,
 } from "./spotify-playback";
 import { parseSecureToken } from "./spotify-token";
+import { normalizePlaylists, spotifyImageSources } from "./spotify-playlists";
+import { playbackPlaylistId } from "./playback-display";
 import { classifySpotifyHealth, shouldRecoverUnexpectedStop, type SpotifyMonitorSnapshot } from "./spotify-monitor";
+import { findSpotifyInstallation, findSpotifyProcesses, launchSpotifyInstallation, SpotifyDesktop, spotifyCrashRecorded, spotifyDesktopInitialized, spotifyDesktopRequired } from "./spotify-desktop";
+import { startsInTray, startupTrayArgument } from "./startup-window";
 import { findRemoteInstaller, type RemoteInstaller } from "./remote-release";
 import { isApprovedExternalUrl, isTrustedIpcRequest, redactSecrets } from "./security-utils";
 import { googleApiError } from "./google-api-utils";
@@ -90,6 +100,8 @@ const empty: Store = {
     defaultPlaylist: "",
     defaultPlaylistUri: "",
     schedulerEnabled: true,
+    systemAudioEnabled: true,
+    systemAudioTargets: [],
     startWithWindows: false,
     startMinimizedToTray: false,
     missedSchedulePolicy: "skip",
@@ -111,7 +123,54 @@ const dataFile = () =>
 const backupDirectory = () => path.join(app.getPath("userData"), "backups");
 const backupSettingsFile = () => path.join(app.getPath("userData"), "backup-settings.json");
 const lanRemotePreference = () => path.join(app.getPath("userData"), "lan-remote-enabled");
-const lanPairings = new LanPairings(() => path.join(app.getPath("userData"), "lan-remote-pairings.json"));
+let deviceRevocations: DeviceRevocationJournal;
+const lanPairings = new LanPairings(() => path.join(app.getPath("userData"), "lan-remote-pairings.json"), Date.now, undefined,
+  deviceId => deviceRevocations ? deviceRevocations.isRevoked(deviceId) : Promise.resolve(false));
+const bootstrapEnrollments: BootstrapEnrollments = new BootstrapEnrollments(path.join(app.getPath("userData"), "bootstrap-enrollment-requests.json"), {
+  deviceExists: id => lanPairings.hasDevice(id),
+  resetExpiredActivation: (requestId, id) => bootstrapActivation.resetExpiredActivation(requestId, id),
+  deviceRevoked: id => deviceRevocations.isRevoked(id),
+  restorationFor: async (id, csrPem, requestId) => {
+    const pending = await deviceRevocations.pendingRestoration(id, requestId);
+    return pending && await schedulerCertificates.restorationCsrMatchesRevokedCertificate(id, csrPem, pending.fingerprint)
+      ? pending.operationId : null;
+  },
+  legacyRestorationFor: async (id, hash, requestId) => {
+    if (!schedulerCertificates.status().ready) return null;
+    const operationId = await deviceRevocations.legacyEnrollmentRevocation(id, requestId);
+    if (!operationId || schedulerCertificates.certificateMetadata(id).some(cert =>
+      cert.enrollmentRequestId !== requestId || !requestId || cert.status !== "pending")) return null;
+    return await lanPairings.isRevokedLegacyAuthorization(id, hash) ? operationId : null;
+  },
+  migrationStatus: async (id, hash) => {
+    const operations = (await deviceRevocations.snapshot()).records.filter(item => item.deviceId === id);
+    if (operations.some(item => item.kind === "client-forget" && item.state === "committed")) return "forgotten";
+    if (operations.some(item => item.state === "pending")) return "revocation-pending";
+    if (operations.some(item => item.disposition === "compromised")) return "compromised";
+    if (operations.some(item => item.disposition === "decommissioned")) return "decommissioned";
+    if (operations.length) return await lanPairings.hasDevice(id) ? "admin-revoked" : "decommissioned";
+    const pairing = await lanPairings.legacyMigrationStatus(id, hash);
+    if (pairing === "active" && schedulerCertificates.certificateMetadata(id).length) return "secured";
+    return pairing;
+  },
+  renewalAllowed: async (id, csrPem) => !(deviceRevocations && await deviceRevocations.isRevoked(id)) && schedulerCertificates.renewalCsrMatchesActiveCertificate(id, csrPem),
+});
+const schedulerCertificates = new SchedulerCertificateLifecycle(
+  path.join(app.getPath("userData"), "scheduler-certificates.json"),
+  path.join(app.getPath("userData"), "scheduler-certificates.initialized"),
+  safeStorage,
+  { secureStorageAvailable },
+);
+const bootstrapActivation = new BootstrapActivation(path.join(app.getPath("userData"), "bootstrap-activation.json"),
+  bootstrapEnrollments, schedulerCertificates, lanPairings, Date.now,
+  deviceId => deviceRevocations ? deviceRevocations.isRevoked(deviceId) : Promise.resolve(false), {
+    pendingRestoration: (...args) => deviceRevocations.pendingRestoration(...args),
+    legacyEnrollmentRevocation: (...args) => deviceRevocations.legacyEnrollmentRevocation(...args),
+    stageLegacyEnrollment: (...args) => deviceRevocations.stageLegacyEnrollment(...args),
+    completeRestoration: (...args) => deviceRevocations.completeRestoration(...args),
+  });
+const bootstrapListener = new LanBootstrapListener(bootstrapEnrollments, 38945, Date.now, bootstrapActivation);
+let deviceIdentityMigrationReady = false;
 const brandingDir = () => path.join(app.getPath("userData"), "branding");
 const brandingDefaults = { pharmacyName: "TWC Stafford", pharmacyLogo: "", pharmacyIcon: "" };
 const brandingFile = (name: string) => {
@@ -152,20 +211,18 @@ const tokenFile = () => path.join(app.getPath("userData"), "spotify-token.bin");
 const googleTokenFile = () => path.join(app.getPath("userData"), "google-business-token.bin");
 const googleClientCredentialFile = () => path.join(app.getPath("userData"), "google-desktop-client.bin");
 const contentSecurityPolicy = () =>
-  `default-src 'self'; script-src 'self'${app.isPackaged ? "" : " 'unsafe-inline'"}; style-src 'self'${app.isPackaged ? "" : " 'unsafe-inline'"}; img-src 'self' data: https://i.scdn.co https://mosaic.scdn.co https://image-cdn-ak.spotifycdn.com; media-src 'self' data:; font-src 'self' data:; connect-src 'self' https://api.spotify.com https://accounts.spotify.com${app.isPackaged ? "" : " ws://localhost:5173 ws://127.0.0.1:5173"}; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'`;
+  `default-src 'self'; script-src 'self'${app.isPackaged ? "" : " 'unsafe-inline'"}; style-src 'self'${app.isPackaged ? "" : " 'unsafe-inline'"}; img-src 'self' data: ${spotifyImageSources}; media-src 'self' data:; font-src 'self' data:; connect-src 'self' https://api.spotify.com https://accounts.spotify.com${app.isPackaged ? "" : " ws://localhost:5173 ws://127.0.0.1:5173"}; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'`;
 const execFileAsync = promisify(execFile);
 async function spotifyDesktopRunning(): Promise<boolean | null> {
   try {
     if (process.platform === "win32") {
       const { stdout } = await execFileAsync(
         "tasklist.exe",
-        ["/FI", "IMAGENAME eq Spotify.exe", "/FO", "CSV", "/NH"],
+        ["/FO", "CSV", "/NH"],
         { timeout: 5000, windowsHide: true },
       );
-      if (/^\s*ERROR:/im.test(stdout)) return null;
-      return stdout
-        .split(/\r?\n/)
-        .some((line) => /^"Spotify\.exe"/i.test(line));
+      const processes = stdout.split(/\r?\n/).filter(line => /^"[^"]+","\d+"/.test(line));
+      return processes.length ? processes.some(line => /^"Spotify\.exe",/i.test(line)) : null;
     }
     const command = process.platform === "darwin" ? "pgrep" : "pgrep";
     const { stdout } = await execFileAsync(
@@ -175,7 +232,7 @@ async function spotifyDesktopRunning(): Promise<boolean | null> {
     );
     return stdout.trim().length > 0;
   } catch (error: any) {
-    if (error?.code === 1) return false;
+    if (process.platform !== "win32" && error?.code === 1) return false;
     return null;
   }
 }
@@ -190,6 +247,7 @@ async function playbackDeviceInfo() {
   }
 }
 async function openSpotifyDesktop(): Promise<{ alreadyOpen: boolean }> {
+  if (desktop) return desktop.open();
   const running = await spotifyDesktopRunning();
   if (!shouldLaunchSpotifyDesktop(running)) {
     if (running === true) return { alreadyOpen: true };
@@ -297,11 +355,6 @@ async function readStore(): Promise<Store> {
       (item.playlistId === undefined || (typeof item.playlistId === "string" && item.playlistId.length <= 256)) &&
       (item.playlistName === undefined || (typeof item.playlistName === "string" && item.playlistName.length <= 300)) &&
       (item.label === undefined || (typeof item.label === "string" && item.label.length <= 200)) && (item.scheduleId === undefined || (typeof item.scheduleId === "string" && item.scheduleId.length <= 128)) && (item.googleSourceId === undefined || (typeof item.googleSourceId === "string" && item.googleSourceId.length <= 256))) &&
-    sourcePlaylists.length <= 5000 && sourcePlaylists.every((item: any) =>
-      isRecord(item) && typeof item.id === "string" && item.id.length > 0 && item.id.length <= 256 &&
-      typeof item.uri === "string" && item.uri.length <= 512 && typeof item.name === "string" && item.name.length <= 500 &&
-      typeof item.description === "string" && item.description.length <= 10000 && Number.isSafeInteger(item.tracks) && item.tracks >= 0 &&
-      (item.image === null || item.image === undefined || (typeof item.image === "string" && item.image.length <= 2048))) &&
     sourceLogs.length <= 1000 && sourceLogs.every((item: any) =>
       isRecord(item) && typeof item.time === "string" && item.time.length <= 64 &&
       ["info", "warn", "error"].includes(item.level) && typeof item.message === "string" && item.message.length <= 500);
@@ -309,9 +362,23 @@ async function readStore(): Promise<Store> {
     await preserveInvalidStore();
     return structuredClone(empty);
   }
+  const audioPreference = readSystemAudioPreference(sourceSettings);
+  const playlists = normalizePlaylists(sourcePlaylists, "disk");
+  if (JSON.stringify(playlists) !== JSON.stringify(sourcePlaylists)) {
+    const digest = crypto.createHash("sha256").update(raw).digest("hex");
+    const backup = `${dataFile()}.playlists-${digest}.bak`;
+    try {
+      await fs.writeFile(backup, raw, { flag: "wx", mode: 0o600 });
+      startupLog(`[storage] Playlist data was backed up to ${path.basename(backup)} before normalization.`);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
   return {
     settings: {
       schedulerEnabled: sourceSettings.schedulerEnabled ?? empty.settings.schedulerEnabled,
+      systemAudioEnabled: audioPreference.enabled,
+      systemAudioTargets: audioPreference.targets,
       startWithWindows: sourceSettings.startWithWindows ?? false,
       startMinimizedToTray: sourceSettings.startMinimizedToTray ?? false,
       missedSchedulePolicy: sourceSettings.missedSchedulePolicy ?? "skip",
@@ -331,8 +398,7 @@ async function readStore(): Promise<Store> {
       ({ id, name, days, ...(dates ? { dates } : {}), ...(date ? { date } : {}), ...(repeat ? { repeat } : {}), ...(googleSourceId ? { googleSourceId } : {}), start, end, ...(playlistId !== undefined ? { playlistId } : {}), ...(playlistName !== undefined ? { playlistName } : {}), enabled, quiet })),
     exceptions: sourceExceptions.map(({ date, type, playlistId, playlistName, label, scheduleId, googleSourceId }: any) =>
       ({ date, type, ...(playlistId !== undefined ? { playlistId } : {}), ...(playlistName !== undefined ? { playlistName } : {}), ...(label !== undefined ? { label } : {}), ...(scheduleId ? { scheduleId } : {}), ...(googleSourceId ? { googleSourceId } : {}) })),
-    playlists: sourcePlaylists.map(({ id, uri, name, description, tracks, image }: any) =>
-      ({ id, uri, name, description, tracks, image: image ?? null })),
+    playlists,
     logs: sourceLogs.map(({ time, level, message }: any) =>
       ({ time, level, message: redactSecrets(message) })),
     announcements: Array.isArray(parsed.announcements) ? parsed.announcements.filter((a: any) => a && typeof a.id === "string" && typeof a.name === "string" && typeof a.enabled === "boolean" && typeof a.file === "string").map((a: any) => ({ id: a.id, name: a.name, file: a.file, enabled: a.enabled, ...(Number.isInteger(a.volume) && a.volume >= 0 && a.volume <= 100 ? { volume: a.volume } : {}) })) : [],
@@ -553,6 +619,25 @@ async function spotifyStatus() {
   }
 }
 let win: BrowserWindow;
+let releaseNotes: {
+  view(): Promise<unknown>;
+  displayed(): Promise<void>;
+} | undefined;
+
+function schedulerReleaseNotes() {
+  return releaseNotes ??= require("../remote-client/release-notes.cjs").createReleaseNotes({
+    application: "scheduler", version: app.getVersion(), directory: app.getPath("userData"),
+  });
+}
+
+ipcMain.handle("release-notes:view", event => {
+  if (!app.isPackaged || event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame) return null;
+  return schedulerReleaseNotes().view();
+});
+ipcMain.handle("release-notes:displayed", event => {
+  if (app.isPackaged && event.sender === win?.webContents && event.senderFrame === win.webContents.mainFrame &&
+      win.isVisible() && !win.isMinimized()) return schedulerReleaseNotes().displayed();
+});
 let tray: Tray | null = null;
 let scheduleCoordinator: ScheduleCoordinator | undefined;
 let announcementService: AnnouncementService | undefined;
@@ -562,7 +647,21 @@ const nextAdvertisementIds = new Map<string, string>();
 let audioResumePending = false;
 let quietResumePending = false;
 let cachedRemoteSchedule: { key: string; summary: ReturnType<typeof remoteScheduleSummary> } | undefined;
-let remoteSpotifyProcess: { expires: number; status: Promise<boolean | null> } | undefined;
+let remoteSpotifyProcess: { expires: number; status: Promise<SchedulerSpotifyStatus> } | undefined;
+
+function schedulerSpotifyStatus(): Promise<SchedulerSpotifyStatus> {
+  if (remoteSpotifyProcess && remoteSpotifyProcess.expires > performance.now()) return remoteSpotifyProcess.status;
+  const probe = {
+    expires: Infinity,
+    status: spotifyDesktopRunning().then(running => {
+      const updatedAt = Date.now();
+      probe.expires = performance.now() + 5000;
+      return { computerName: os.hostname(), running, updatedAt };
+    }),
+  };
+  remoteSpotifyProcess = probe;
+  return probe.status;
+}
 const clientAudio = new ClientAudioQueue();
 async function pauseScheduledSpotify(): Promise<{ device: string; context?: string; track?: string } | undefined> {
   // Let a playlist write already sent to Spotify settle before taking the pause snapshot.
@@ -773,9 +872,82 @@ function playScheduledAudio(kind: AudioKind, scheduleId: string, id: string, vol
     .catch(error => { release(null); player.stop(); throw error; });
 }
 
+const systemAudio = new SystemAudio();
+let systemAudioReady = false;
+let systemAudioStartupError: string | null = null;
+
+function systemAudioStatus() {
+  return { ...systemAudio.status(), ready: systemAudioReady, startupError: systemAudioStartupError };
+}
+
+async function pairedSystemAudioTargets(targets: string[]) {
+  const { clients } = await lanPairings.management(false);
+  const paired = new Set(clients.map(client => client.id));
+  return [...new Set(targets.filter(id => paired.has(id)))];
+}
+
+async function restoreSystemAudioPreference() {
+  const { settings } = await readStore();
+  const preference = readSystemAudioPreference(settings);
+  const targets = await pairedSystemAudioTargets(preference.targets);
+  if (shutdownLogging) return;
+  systemAudio.configure(preference.enabled, targets);
+  systemAudioReady = true;
+}
+
+async function saveSystemAudioPreference(enabled: boolean, targets: string[]) {
+  const store = await readStore();
+  store.settings.systemAudioEnabled = enabled;
+  store.settings.systemAudioTargets = targets;
+  await writeStore(store);
+  if (!shutdownLogging) systemAudio.configure(enabled, targets);
+}
+
+function remoteErrorText(error: unknown) {
+  const message = error instanceof Error ? error.message : "Unexpected failure.";
+  return redactSecrets(message).replace(/[\r\n\t]+/g, " ").slice(0, 240);
+}
+
+function assertRemoteListenersReady(status: ReturnType<typeof lanRemote.status>) {
+  startupLog(`[remote-access] mTLS listener port 38944: ${status.secureOnline ? "ready" : `failed: ${remoteErrorText(status.secureError || "Listener did not start.")}`}`);
+  startupLog(`[remote-access] HTTPS bootstrap listener port 38945: ${status.bootstrapOnline ? "ready" : `failed: ${remoteErrorText(status.bootstrapError || "Listener did not start.")}`}`);
+  startupLog(`[remote-access] legacy HTTP listener port 38942: ${status.online ? "ready" : `failed: ${remoteErrorText(status.error || "Listener did not start.")}`}`);
+  if (!status.online) throw new Error(`Legacy HTTP listener (port 38942) failed: ${status.error || "Listener did not start."}`);
+  if (!status.secureOnline) throw new Error(`mTLS listener (port 38944) failed: ${status.secureError || "Listener did not start."}`);
+  if (!status.bootstrapOnline) throw new Error(`HTTPS bootstrap listener (port 38945) failed: ${status.bootstrapError || "Listener did not start."}`);
+}
+
+function scheduleSystemAudioLanRetry() {
+  if (shutdownLogging || !deviceIdentityMigrationReady) return;
+  setTimeout(() => {
+    const needsLan = () => {
+      if (shutdownLogging || !systemAudioReady) return false;
+      const lan = lanRemote.status();
+      if (!lan.enabled || lan.online) return false;
+      const audio = systemAudio.status();
+      return audio.enabled && audio.targets.length > 0;
+    };
+    if (!needsLan()) {
+      scheduleSystemAudioLanRetry();
+      return;
+    }
+    void withStoreMutation(async () => {
+      if (needsLan() && deviceIdentityMigrationReady) await lanRemote.configure(true);
+    }).catch(error => startupLog(`Could not retry LAN remote access: ${String(error)}`))
+      .finally(scheduleSystemAudioLanRetry);
+  }, 5000).unref();
+}
+
 const lanRemote = new LanRemote({
+  systemAudio,
+  certificates: schedulerCertificates,
   discoveryName: `TWC Spotify Scheduler · ${os.hostname().slice(0, 65)}`,
   pairings: lanPairings,
+  bootstrap: bootstrapListener,
+  revocations: {
+    forget: (operationId, deviceId, retrySecret) => deviceRevocations.forget(operationId, deviceId, retrySecret),
+    isRevoked: deviceId => deviceRevocations.isRevoked(deviceId),
+  },
   clientAudio: { queue: clientAudio, read: readClientAudio },
   clientSync,
   theme: {
@@ -796,48 +968,45 @@ const lanRemote = new LanRemote({
     }
   },
   playback: async () => {
-    if (observedPlayback && Date.now() - observedPlayback.at < 8000) return observedPlayback.value;
-    return currentPlayback();
+    const playback = observedPlayback && Date.now() - observedPlayback.at < 8000
+      ? observedPlayback.value : await currentPlayback();
+    return playbackWithPlaylist(playback);
   },
-  control: (action, value) => controlSpotifyPlayback(action, value),
+  control: async (action, value) => playbackWithPlaylist(await controlSpotifyPlayback(action, value)),
   changePlaylist: changeClientPlaylist,
   blocked: async () => {
     const { settings, schedules } = await readStore();
     return remotePlaybackBlock(audioActivity(), settings.schedulerEnabled === true && activeQuietSchedules(schedules as any, new Date()).length > 0);
   },
-  dashboard: async pairingToken => {
+  dashboard: async deviceId => {
     const store = await readStore();
     const { settings, schedules, exceptions, playlists } = store;
     const dashboardStore = { ...store, schedules: schedules as any, exceptions: exceptions as any, playlists: playlists as any };
     const now = new Date();
+    const randomTimes = [...randomAdvertisementTimes.entries()].sort(([a], [b]) => a.localeCompare(b));
     const key = JSON.stringify([Math.floor(now.getTime() / 60_000), now.getTimezoneOffset(), settings.schedulerEnabled,
-      settings.defaultPlaylist, settings.timezone, schedules, exceptions, playlists]);
+      settings.defaultPlaylist, settings.timezone, schedules, exceptions, playlists, store.announcements, store.advertisements,
+      store.announcementSchedules, store.advertisementSchedules, randomTimes]);
     const previousAction = cachedRemoteSchedule?.summary.nextAction;
     if (cachedRemoteSchedule?.key !== key || (previousAction?.at && Date.parse(previousAction.at) <= now.getTime())) {
-      cachedRemoteSchedule = { key, summary: remoteScheduleSummary(dashboardStore, now) };
+      cachedRemoteSchedule = { key, summary: remoteScheduleSummary(dashboardStore, now, randomAdvertisementTimes) };
     }
     const schedule = cachedRemoteSchedule.summary;
-    let spotifyRunning: boolean | null | undefined;
-    if (!pairingToken) {
-      if (!remoteSpotifyProcess || remoteSpotifyProcess.expires <= now.getTime()) {
-        remoteSpotifyProcess = { expires: now.getTime() + 10_000, status: spotifyDesktopRunning() };
-      }
-      spotifyRunning = await remoteSpotifyProcess.status;
-    }
+    const schedulerSpotify = await schedulerSpotifyStatus();
     const activity = audioActivity();
     const spotify = observedPlayback && Date.now() - observedPlayback.at < 12_000 && spotifyHealth.state === "disconnected"
       ? "connected" : spotifyHealth.state;
     return {
       ...schedule,
-      ...(pairingToken ? {
+      ...(deviceId ? {
         playlists: synchronizedPlaylists(playlists).flatMap(({ id, name }) =>
           typeof id === "string" && /^[A-Za-z0-9]{22}$/.test(id) && typeof name === "string" && name.trim()
             ? [{ id, name: name.slice(0, 200) }] : []),
         upcomingActions: clientUpcomingActions(dashboardStore,
-          await clientSync.assignment(crypto.createHash("sha256").update(pairingToken).digest("hex")), randomAdvertisementTimes, now),
+          await clientSync.assignment(deviceId), randomAdvertisementTimes, now),
       } : {}),
       spotify,
-      spotifyRunning,
+      ...(deviceId ? { schedulerSpotify } : { spotifyRunning: schedulerSpotify.running }),
       brandName: typeof settings.pharmacyName === "string" && settings.pharmacyName.trim() ? settings.pharmacyName : brandingDefaults.pharmacyName,
       brandLogoRevision: settings.pharmacyLogo
         ? crypto.createHash("sha256").update(String(settings.pharmacyLogo)).digest("hex").slice(0, 16) : undefined,
@@ -847,6 +1016,17 @@ const lanRemote = new LanRemote({
     };
   },
 });
+deviceRevocations = new DeviceRevocationJournal(path.join(app.getPath("userData"), "device-revocation-journal.json"), async deviceId => {
+  const certificates = schedulerCertificates.certificateMetadata(deviceId);
+  for (const certificate of certificates) lanRemote.disconnectCertificate(certificate.fingerprint);
+  for (const certificate of certificates) if (certificate.status !== "revoked")
+    await schedulerCertificates.revokeClientCertificate(deviceId, certificate.fingerprint);
+  await lanPairings.revokeId(deviceId);
+  systemAudio.remove(deviceId);
+  clientAudio.revokeId(deviceId);
+  // Keep assignment and system-audio target references attached to the revoked
+  // identity for explicit administrator review; never transfer or erase them.
+});
 let observedPlayback: { at: number; value: unknown } | null = null;
 let spotifyMonitorTimer: NodeJS.Timeout | null = null;
 let spotifyHealth: SpotifyMonitorSnapshot = { state: "disconnected", message: "Connect Spotify in Settings.", connected: false };
@@ -854,6 +1034,7 @@ let spotifyHealthInFlight: Promise<void> | null = null;
 let spotifyCommandInFlight: Promise<unknown> | null = null;
 let clientPlaylistWrite: Promise<unknown> | null = null;
 let monitorPreviouslyPlaying: boolean | null = null;
+let spotifyManuallyPaused = false;
 const claimedAdvertisements = new Map<string, number>();
 let backupService: BackupService | undefined;
 let shutdownLogging = false;
@@ -922,6 +1103,138 @@ function createBackupService() {
       if (!isRecord(value) || (value.settings !== undefined && !isRecord(value.settings)) || ["schedules", "exceptions", "playlists", "logs", "announcements", "announcementSchedules", "advertisements", "advertisementSchedules"].some(key => value[key] !== undefined && !Array.isArray(value[key]))) throw new Error("The backup settings file is incomplete or unsupported.");
     },
     validateSnapshot: validateBackupSnapshot,
+    validateSecurityState: files => {
+      let pairings: any = [];
+      let certificates: any = null;
+      let assignments: any = {};
+      try { if (files["lan-remote-pairings.json"]) pairings = JSON.parse(files["lan-remote-pairings.json"].toString("utf8")); } catch { throw new Error("Backup pairing state is invalid JSON."); }
+      try { if (files["scheduler-certificates.json"]) certificates = JSON.parse(files["scheduler-certificates.json"].toString("utf8")); } catch { throw new Error("Backup certificate state is invalid JSON."); }
+      try { if (files["client-assignments.json"]) assignments = JSON.parse(files["client-assignments.json"].toString("utf8")); } catch { throw new Error("Backup Client assignments are invalid JSON."); }
+      let deviceIds: Set<string>;
+      if (Array.isArray(pairings)) {
+        if (pairings.some(item => !isRecord(item) || typeof item.hash !== "string" || !/^[a-f0-9]{64}$/.test(item.hash) || !Number.isSafeInteger(item.expires) || (item.revoked !== undefined && typeof item.revoked !== "boolean")) ||
+            new Set(pairings.map((item: any) => item.hash)).size !== pairings.length) throw new Error("Backup pairing records are inconsistent or unsupported.");
+        deviceIds = new Set(pairings.map((item: any) => item.hash));
+      } else if (pairings?.schemaVersion === 2 && Array.isArray(pairings.devices) && Array.isArray(pairings.authorizations)) {
+        deviceIds = new Set<string>();
+        for (const device of pairings.devices) {
+          if (!isRecord(device) || typeof device.deviceId !== "string" || !/^[a-f0-9]{64}$/.test(device.deviceId) || deviceIds.has(device.deviceId)) throw new Error("Backup stable Device IDs are invalid or duplicated.");
+          deviceIds.add(device.deviceId);
+        }
+        const authHashes = new Set<string>();
+        const enrollmentIds = new Set<string>();
+        for (const auth of pairings.authorizations) {
+          if (!isRecord(auth) || typeof auth.tokenHash !== "string" || !/^[a-f0-9]{64}$/.test(auth.tokenHash) || authHashes.has(auth.tokenHash) ||
+              typeof auth.deviceId !== "string" || !deviceIds.has(auth.deviceId) || !Number.isSafeInteger(auth.expires) || typeof auth.revoked !== "boolean")
+            throw new Error("Backup pairing authorization has an invalid hash or Device ID reference.");
+          if (auth.enrollmentRequestId !== undefined && (typeof auth.enrollmentRequestId !== "string" || !/^[a-f0-9]{32}$/.test(auth.enrollmentRequestId) || enrollmentIds.has(auth.enrollmentRequestId)))
+            throw new Error("Backup pairing authorization has an invalid or duplicate enrollment reference.");
+          if (auth.enrollmentRequestId) enrollmentIds.add(auth.enrollmentRequestId);
+          authHashes.add(auth.tokenHash);
+        }
+      } else throw new Error("Backup pairing records are inconsistent or unsupported.");
+      let revocations: any = null;
+      if (files["device-revocation-journal.json"]) {
+        try { revocations = DeviceRevocationJournal.validateSnapshot(JSON.parse(files["device-revocation-journal.json"].toString("utf8"))); }
+        catch { throw new Error("Backup device revocation journal is inconsistent or unsupported."); }
+        for (const operation of revocations.records) {
+          if (!deviceIds.has(operation.deviceId) && operation.disposition !== "decommissioned")
+            throw new Error("A revocation record refers to a device missing from backup pairing state.");
+          const latest = revocations.records.filter((record: any) => record.deviceId === operation.deviceId).at(-1);
+          if (latest === operation && operation.state === "committed" && deviceRevocationApplies(revocations, operation.deviceId)) {
+            const stagedId = hasRestorationBlocker(revocations, operation.deviceId) ? null : operation.restoration?.requestId;
+            const activeAuthorization = Array.isArray(pairings) ? pairings.some((item: any) => item.hash === operation.deviceId && item.revoked !== true && item.expires > Date.now())
+              : pairings.authorizations.some((item: any) => item.deviceId === operation.deviceId && item.revoked !== true &&
+                item.expires > Date.now() && (!stagedId || item.enrollmentRequestId !== stagedId));
+            if (activeAuthorization || certificates?.clients.some((item: any) => item.deviceId === operation.deviceId &&
+                item.status === "active" && (!stagedId || item.enrollmentRequestId !== stagedId)))
+              throw new Error("A committed device revocation conflicts with active pairing or certificate state.");
+          }
+        }
+      }
+      if (certificates !== null && (certificates.schemaVersion !== 1 || !Array.isArray(certificates.clients) || certificates.clients.some((item: any) => !isRecord(item) || !/^[a-f0-9]{64}$/.test(String(item.deviceId)) || !/^[a-f0-9]{64}$/.test(String(item.fingerprint)) || !["pending", "active", "revoked", "superseded"].includes(item.status) || (item.enrollmentRequestId !== undefined && !/^[a-f0-9]{32}$/.test(item.enrollmentRequestId)) || (item.csrFingerprint !== undefined && !/^[a-f0-9]{64}$/.test(item.csrFingerprint)))))
+        throw new Error("Backup Scheduler certificate records are inconsistent or unsupported.");
+      if (!isRecord(assignments)) throw new Error("Backup Client assignments are invalid.");
+      if (!!files["scheduler-certificates.json"] !== !!files["scheduler-certificates.initialized"])
+        throw new Error("Scheduler certificate store and initialization marker are incomplete or from different states.");
+      for (const id of Object.keys(assignments)) if (!/^[a-f0-9]{64}$/.test(id) || !deviceIds.has(id)) throw new Error("A Client assignment refers to a device missing from backup pairing state.");
+      if (files["scheduler-data.json"]) {
+        let store: any;
+        try { store = JSON.parse(files["scheduler-data.json"].toString("utf8")); } catch { throw new Error("Scheduler data is invalid JSON."); }
+        const targets = store?.settings?.systemAudioTargets;
+        if (targets !== undefined && (!Array.isArray(targets) || targets.some((id: unknown) => typeof id !== "string" || !deviceIds.has(id))))
+          throw new Error("A system-audio target refers to a device missing from pairing state.");
+      }
+      let bootstrap: any;
+      let activation: any;
+      if (files["bootstrap-enrollment-requests.json"]) {
+        try { bootstrap = JSON.parse(files["bootstrap-enrollment-requests.json"].toString("utf8")); }
+        catch { throw new Error("Bootstrap enrollment state is invalid JSON."); }
+        if (bootstrap?.schemaVersion !== 1 || !Array.isArray(bootstrap.requests) || bootstrap.requests.length > 500)
+          throw new Error("Bootstrap enrollment state is incomplete or unsupported.");
+        const requestIds = new Set<string>(), deviceIdsSeen = new Set<string>(), nonces = new Set<string>();
+        for (const item of bootstrap.requests) {
+          const reserved = isRecord(item) && item.activated !== true && (item.state === "approved" || item.state === "pending" && Number.isSafeInteger(item.expiresAt) && item.expiresAt > Date.now());
+          if (!isRecord(item) || typeof item.id !== "string" || !/^[a-f0-9]{32}$/.test(item.id) || requestIds.has(item.id) ||
+              typeof item.deviceId !== "string" || !/^[a-f0-9]{64}$/.test(item.deviceId) || (reserved && deviceIdsSeen.has(item.deviceId)) ||
+              typeof item.csrPem !== "string" || !item.csrPem.length || item.csrPem.length > 64 * 1024 ||
+              typeof item.csrFingerprint !== "string" || !/^[a-f0-9]{64}$/.test(item.csrFingerprint) || typeof item.code !== "string" || !/^\d{6}$/.test(item.code) ||
+              !Number.isSafeInteger(item.createdAt) || !Number.isSafeInteger(item.expiresAt) || !["pending", "approved", "rejected", "expired"].includes(item.state) ||
+              (item.renewal !== undefined && typeof item.renewal !== "boolean") || (item.recoverAuthorization !== undefined && typeof item.recoverAuthorization !== "boolean") || (item.activated !== undefined && typeof item.activated !== "boolean") ||
+              typeof item.pollingSecretHash !== "string" || !/^[a-f0-9]{64}$/.test(item.pollingSecretHash) || typeof item.nonce !== "string" || !/^[a-f0-9]{32}$/.test(item.nonce) || nonces.has(item.nonce))
+            throw new Error("Bootstrap enrollment requests are inconsistent.");
+          requestIds.add(item.id); if (reserved) deviceIdsSeen.add(item.deviceId); nonces.add(item.nonce);
+        }
+      }
+      if (files["bootstrap-activation.json"]) {
+        try { activation = JSON.parse(files["bootstrap-activation.json"].toString("utf8")); }
+        catch { throw new Error("Bootstrap activation journal is invalid JSON."); }
+        if (activation?.schemaVersion !== 1 || !Array.isArray(activation.operations) || activation.operations.length > 500)
+          throw new Error("Bootstrap activation journal is incomplete or unsupported.");
+        const requests = new Map<string, any>((bootstrap?.requests || []).map((item: any) => [item.id, item]));
+        const operations = new Set<string>();
+        for (const operation of activation.operations) {
+          const request = requests.get(operation?.requestId);
+          const certificate = certificates?.clients.find((item: any) => item.enrollmentRequestId === operation?.requestId);
+          const authorization = !Array.isArray(pairings) ? pairings.authorizations.find((item: any) => item.enrollmentRequestId === operation?.requestId) : null;
+          if (!isRecord(operation) || !/^[a-f0-9]{32}$/.test(operation.requestId) || operations.has(operation.requestId) ||
+              !request || request.deviceId !== operation.deviceId || operation.restorationId !== request.restorationId ||
+              !(["approved", "expired"].includes(request.state) || request.state === "rejected" && certificate?.status === "revoked" ||
+                request.state === "pending" && operation.state === "issued" && certificate?.status === "pending" &&
+                !deviceIds.has(operation.deviceId) && canAwaitBootstrapRegistration(certificate, certificates?.ca?.certificatePem,
+                  bootstrap, activation, revocations ?? undefined)) ||
+              !certificate || certificate.deviceId !== operation.deviceId || certificate.fingerprint !== operation.certificateFingerprint ||
+              certificate.csrFingerprint !== operation.csrFingerprint || !["pending", "active", "revoked", "superseded"].includes(certificate.status) ||
+              operation.state !== "active" && !["pending", "active", "revoked"].includes(certificate.status) ||
+              !["issued", "challenged", "committing", "active"].includes(operation.state) ||
+              typeof operation.preserveAuthorization !== "boolean" || typeof operation.peerAddress !== "string" ||
+              !(operation.pairingTokenHash === null || typeof operation.pairingTokenHash === "string" && /^[a-f0-9]{64}$/.test(operation.pairingTokenHash)) ||
+              operation.state === "committing" && !operation.preserveAuthorization && !operation.pairingTokenHash ||
+              operation.state === "active" && !operation.preserveAuthorization && (!authorization || authorization.deviceId !== operation.deviceId))
+            throw new Error("Bootstrap activation journal has inconsistent certificate, request, or pairing references.");
+          operations.add(operation.requestId);
+        }
+      }
+      const unregistered = new Set<string>();
+      for (const client of certificates?.clients ?? []) if (!deviceIds.has(client.deviceId)) {
+        if (unregistered.has(client.deviceId) || !canAwaitBootstrapRegistration(client, certificates?.ca?.certificatePem,
+            bootstrap, activation, revocations ?? undefined))
+          throw new Error("A certificate refers to a device missing from backup pairing state.");
+        unregistered.add(client.deviceId);
+      }
+    },
+    validateCurrentSecurityState: files => {
+      const status = schedulerCertificates.status();
+      if (!status.ready || status.recoveryRequired) throw new Error("Current Scheduler certificate state is not verified; legacy restore is disabled.");
+      const raw = files["scheduler-certificates.json"];
+      if (!raw) throw new Error("Current Scheduler certificate state is missing; legacy restore is disabled.");
+      let saved: any;
+      try { saved = JSON.parse(raw.toString("utf8")); } catch { throw new Error("Current Scheduler certificate state is invalid; legacy restore is disabled."); }
+      if (saved.ca?.certificatePem !== status.caCertificatePem || !Array.isArray(saved.clients) || saved.clients.length !== status.clients.length)
+        throw new Error("Current Scheduler CA or certificate history differs from the validated in-memory state; legacy restore is disabled.");
+      for (const client of saved.clients) if (!status.clients.some(item => item.deviceId === client.deviceId && item.fingerprint === client.fingerprint && item.status === client.status))
+        throw new Error("Current Scheduler certificate history differs from the validated in-memory state; legacy restore is disabled.");
+    },
     log: addLog,
     onStatus: publishBackupStatus,
   });
@@ -976,7 +1289,7 @@ function assertTrustedSender(event: Electron.IpcMainInvokeEvent) {
 }
 function syncWindowsLoginItem(enabled: boolean) {
   if (process.platform !== "win32" || !app.isPackaged) return;
-  app.setLoginItemSettings({ openAtLogin: enabled, args: ["--startup-tray"] });
+  app.setLoginItemSettings({ openAtLogin: enabled, args: [startupTrayArgument] });
 }
 function isTrustedAppUrl(raw: string) {
   try {
@@ -1204,17 +1517,50 @@ app
     startupLog(
       `Electron ready; packaged=${app.isPackaged}; appPath=${app.getAppPath()}; localTimeZone=${Intl.DateTimeFormat().resolvedOptions().timeZone}`,
     );
+    const lanAddress = findLanNetwork()?.address;
+    try {
+      const certificateStatus = await schedulerCertificates.initialize([lanAddress, os.hostname(), "localhost"].filter((value): value is string => !!value));
+      startupLog(`[certificates] Lifecycle ready; Scheduler identities: ${certificateStatus.serverIdentities.join(", ")}.`);
+    } catch (error: any) {
+      startupLog(`[certificates] ${error?.message || "Certificate lifecycle requires recovery."}`);
+    }
     try { backupService = createBackupService(); await backupService.initialize(); }
     catch (error) { startupLog(`Automatic backup service could not start: ${String(error)}`); backupService = undefined; }
+    try {
+      if (!schedulerCertificates.status().ready)
+        throw new Error("Scheduler certificate state requires recovery before LAN services can start.");
+      await bootstrapEnrollments.validateStoredRequests();
+      await bootstrapActivation.validateStoredOperations();
+      await deviceRevocations.snapshot();
+      const userData = app.getPath("userData");
+      const migration = new DeviceIdentityMigration({ userData,
+        pairings: path.join(userData, "lan-remote-pairings.json"),
+        certificates: path.join(userData, "scheduler-certificates.json"),
+        assignments: path.join(userData, "client-assignments.json"),
+        schedulerData: dataFile(),
+      });
+      const migrated = await migration.migrate(async () => {
+        if (!backupService) throw new Error("A verified security-state backup is required before Device ID migration.");
+        const backup = await backupService.createBackup("device-identity-pre-migration", { force: true });
+        if (!backup) throw new Error("The required pre-migration backup was not created.");
+      });
+      await deviceRevocations.reconcile();
+      await bootstrapActivation.initialize();
+      await deviceRevocations.reconcile();
+      deviceIdentityMigrationReady = true;
+      startupLog(`[device-identity] Migration inventory ready; format=${migrated.format}; devices=${migrated.deviceCount}; authorizations=${migrated.authorizationCount}.`);
+    } catch (error) {
+      deviceIdentityMigrationReady = false;
+      startupLog(`[device-identity] LAN authorization disabled: ${String(error)}`);
+    }
     const storeAtStartup = await readStore();
-    // Windows does not expose wasOpenedAtLogin through Electron; this marker is
-    // supplied only by the login item configured below.
-    const openedAtLogin = process.platform === "win32" && app.isPackaged && process.argv.includes("--startup-tray");
     try { syncWindowsLoginItem(storeAtStartup.settings.startWithWindows === true); }
     catch (error) { startupLog(`Could not synchronize Windows startup registration: ${String(error)}`); }
     const trayAvailable = createTray();
-    const startMinimized = !!openedAtLogin && storeAtStartup.settings.startMinimizedToTray === true && trayAvailable;
+    const startMinimized = startsInTray(process.platform, app.isPackaged, process.argv,
+      storeAtStartup.settings.startMinimizedToTray === true, trayAvailable);
     createWindow(!startMinimized);
+    desktop?.start();
     if (pendingRestore) {
       pendingRestore = false;
       restoreMainWindow();
@@ -1267,9 +1613,34 @@ app
     setInterval(() => void primeScheduledAudio().catch(() => {}), 5000).unref();
     void withStoreMutation(async () => {
       if (shutdownLogging) return;
-      const enabled = await fs.readFile(lanRemotePreference(), "utf8").catch(() => "");
-      if (!shutdownLogging) await lanRemote.configure(enabled === "enabled");
-    }).catch(() => startupLog("Could not initialize LAN remote access."));
+      try {
+        await restoreSystemAudioPreference();
+      } catch (error) {
+        systemAudioStartupError = "Could not restore System Audio settings.";
+        startupLog(`Could not restore System Audio settings: ${String(error)}`);
+      }
+      let enabled = "";
+      try { enabled = await fs.readFile(lanRemotePreference(), "utf8"); startupLog("[remote-access] preference read: success."); }
+      catch (error: any) {
+        if (error?.code === "ENOENT") startupLog("[remote-access] preference read: no saved preference; defaulting to disabled.");
+        else { startupLog(`[remote-access] preference read: failed: ${remoteErrorText(error)}`); throw new Error(`Remote Access preference read failed: ${remoteErrorText(error)}`); }
+      }
+      if (!shutdownLogging && deviceIdentityMigrationReady && enabled === "enabled") {
+        try {
+          await lanRemote.configure(true);
+          assertRemoteListenersReady(lanRemote.status());
+          startupLog("[remote-access] overall initialization: ready.");
+        } catch (error) {
+          await lanRemote.configure(false);
+          startupLog(`[remote-access] overall initialization: failed: ${remoteErrorText(error)}; listeners closed and preference reset to disabled.`);
+          await fs.writeFile(lanRemotePreference(), "disabled").catch(writeError => startupLog(`[remote-access] preference rollback failed: ${remoteErrorText(writeError)}`));
+        }
+      } else {
+        await lanRemote.configure(false);
+        startupLog(`[remote-access] overall initialization: disabled${enabled === "enabled" ? " (identity migration is not ready)" : ""}.`);
+      }
+    }).catch(error => startupLog(`[remote-access] overall initialization failed: ${remoteErrorText(error)}`));
+    scheduleSystemAudioLanRetry();
     void spotifyMonitorTick();
     spotifyMonitorTimer = setInterval(() => { void spotifyMonitorTick(); }, 30_000);
     powerMonitor.on("resume", () => void announcementService?.tick("resume"));
@@ -1284,6 +1655,8 @@ app.on("before-quit", (event) => {
   if (shutdownLogging) return;
   event.preventDefault();
   shutdownLogging = true;
+  desktop?.stop();
+  if (spotifyMonitorTimer) clearInterval(spotifyMonitorTimer);
   spotifyAuthorization?.abort();
   startupLog("Application shutting down; scheduler stopped.");
   void Promise.all([scheduleCoordinator?.stop(), announcementService?.stop(), backupService?.stop(), lanRemote.close()])
@@ -1438,6 +1811,19 @@ ipcMain.handle("backup:select-restore", async (event) => {
 ipcMain.handle("backup:restore", async (event, token: string) => {
   assertTrustedSender(event);
   if (!backupService) throw new Error("Backup service is unavailable.");
+  const restoreKind = backupService.selectedRestoreKind(token);
+  if (!restoreKind) throw new Error("The backup selection expired. Select and verify the archive again.");
+  const legacy = restoreKind === "legacy-application-data";
+  const confirmation = await dialog.showMessageBox(win, {
+    type: "warning",
+    title: legacy ? "Restore Legacy Application Data" : "Restore Complete Scheduler Backup",
+    message: legacy ? "This older backup contains application data but no Scheduler security state." : "This backup contains application data and Scheduler security state.",
+    detail: legacy
+      ? "Current Scheduler certificates, CA state, pairings, assignments, and system-audio targets will be validated and preserved. Other current application data will be replaced after a safety backup. The Scheduler will restart."
+      : "The current application data and security state will be replaced after a safety backup. The Scheduler will restart.",
+    buttons: ["Cancel", "Restore and Restart"], defaultId: 0, cancelId: 0,
+  });
+  if (confirmation.response !== 1) return { cancelled: true };
   let result: any;
   let preparing = false;
   try {
@@ -1474,6 +1860,21 @@ ipcMain.handle("updater:install", async (event) => {
 });
 ipcMain.handle("data:save", async (_e, input, validateOnly = false, replaceDefaultPlaylist = false) => {
   assertTrustedSender(_e);
+  const playlistDiagnostic = {
+    source: "Main Scheduler",
+    operation: validateOnly === true ? "data:save (validate import)" : "data:save",
+  };
+  const describe = (value: unknown) =>
+    value === undefined ? { type: "undefined", missing: true } :
+    value === null ? { type: "null" } :
+    Array.isArray(value) || typeof value === "string"
+      ? { type: Array.isArray(value) ? "array" : "string", length: value.length }
+      : { type: typeof value };
+  const rejectPlaylists = (message: string, details: object): never => {
+    const error = new Error(message);
+    console.error("[playlist] Validation failed", JSON.stringify({ ...playlistDiagnostic, ...details }), redactSecrets(error.stack ?? error.message));
+    throw error;
+  };
   const validDays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   let serializedSize: number;
   try {
@@ -1495,8 +1896,13 @@ ipcMain.handle("data:save", async (_e, input, validateOnly = false, replaceDefau
     input.exceptions.length > 1000 ||
     !Array.isArray(input.playlists) ||
     input.playlists.length > 5000
-  )
+  ) {
+    if (!Array.isArray(input?.playlists) || input.playlists.length > 5000)
+      rejectPlaylists("Invalid application data.", {
+        issues: [{ field: "playlists", expected: "array with at most 5000 entries", actual: describe(input?.playlists) }],
+      });
     throw new Error("Invalid application data.");
+  }
   const ids = new Set<string>();
   for (const s of input.schedules) {
     if (
@@ -1593,27 +1999,13 @@ ipcMain.handle("data:save", async (_e, input, validateOnly = false, replaceDefau
       );
     exceptionDates.add(exceptionKey);
   }
-  for (const playlist of input.playlists) {
-    let validImage = playlist?.image === null || playlist?.image === undefined;
-    if (typeof playlist?.image === "string" && playlist.image.length <= 2048) {
-      try {
-        const imageUrl = new URL(playlist.image);
-        validImage = imageUrl.protocol === "https:" && ["i.scdn.co", "mosaic.scdn.co", "image-cdn-ak.spotifycdn.com"].includes(imageUrl.hostname) && !imageUrl.username && !imageUrl.password;
-      } catch {
-        validImage = false;
-      }
-    }
-    if (
-      !playlist ||
-      typeof playlist.id !== "string" || !playlist.id || playlist.id.length > 256 ||
-      typeof playlist.uri !== "string" || playlist.uri.length > 512 ||
-      typeof playlist.name !== "string" || playlist.name.length > 500 ||
-      typeof playlist.description !== "string" || playlist.description.length > 10000 ||
-      !Number.isSafeInteger(playlist.tracks) || playlist.tracks < 0 ||
-      !validImage
-    ) throw new Error("Invalid Spotify playlist data.");
+  let playlists: ReturnType<typeof normalizePlaylists>;
+  try {
+    playlists = normalizePlaylists(input.playlists, "save");
+  } catch (error) {
+    return rejectPlaylists(error instanceof Error ? error.message : "Invalid Spotify playlist data.", { playlistCount: input.playlists.length });
   }
-  const settingKeys = new Set(["schedulerEnabled", "startWithWindows", "startMinimizedToTray", "missedSchedulePolicy", "spotifyClientId", "googleClientId", "googleLocation", "googleLocationTitle", "googleLastSync", "googleSyncMinutes", "defaultPlaylist", "defaultPlaylistUri", "timezone", "pharmacyName", "pharmacyLogo", "pharmacyIcon"]);
+  const settingKeys = new Set(["schedulerEnabled", "systemAudioEnabled", "systemAudioTargets", "startWithWindows", "startMinimizedToTray", "missedSchedulePolicy", "spotifyClientId", "googleClientId", "googleLocation", "googleLocationTitle", "googleLastSync", "googleSyncMinutes", "defaultPlaylist", "defaultPlaylistUri", "timezone", "pharmacyName", "pharmacyLogo", "pharmacyIcon"]);
   if (
     Object.keys(input.settings).some((key) => !settingKeys.has(key)) ||
     typeof input.settings.schedulerEnabled !== "boolean" ||
@@ -1637,6 +2029,8 @@ ipcMain.handle("data:save", async (_e, input, validateOnly = false, replaceDefau
     await writeStore({
       settings: {
         schedulerEnabled: input.settings.schedulerEnabled,
+        systemAudioEnabled: current.settings.systemAudioEnabled,
+        systemAudioTargets: current.settings.systemAudioTargets,
         startWithWindows: input.settings.startWithWindows === true,
         startMinimizedToTray: input.settings.startMinimizedToTray === true,
         missedSchedulePolicy: input.settings.missedSchedulePolicy === "latest-within-5-minutes" ? "latest-within-5-minutes" : "skip",
@@ -1658,8 +2052,7 @@ ipcMain.handle("data:save", async (_e, input, validateOnly = false, replaceDefau
         ({ id, name, days, ...(dates ? { dates } : {}), ...(date ? { date } : {}), ...(repeat ? { repeat } : {}), ...(googleSourceId ? { googleSourceId } : {}), start, end, ...(playlistId !== undefined ? { playlistId } : {}), ...(playlistName !== undefined ? { playlistName } : {}), enabled, quiet })),
       exceptions: input.exceptions.map(({ date, type, playlistId, playlistName, label, scheduleId, googleSourceId }: any) =>
         ({ date, type, ...(playlistId !== undefined ? { playlistId } : {}), ...(playlistName !== undefined ? { playlistName } : {}), ...(label !== undefined ? { label } : {}), ...(scheduleId ? { scheduleId } : {}), ...(googleSourceId ? { googleSourceId } : {}) })),
-      playlists: input.playlists.map(({ id, uri, name, description, tracks, image }: any) =>
-        ({ id, uri, name, description, tracks, image: image ?? null })),
+      playlists,
       logs: current.logs,
       announcements: Array.isArray(input.announcements) ? input.announcements.filter((a: any) => a && typeof a.id === "string" && typeof a.name === "string" && a.name.length <= 500 && typeof a.file === "string" && typeof a.enabled === "boolean").map((a: any) => ({ id: a.id, name: a.name, file: a.file, enabled: a.enabled, ...(Number.isInteger(a.volume) && a.volume >= 0 && a.volume <= 100 ? { volume: a.volume } : {}) })) : current.announcements,
       announcementSchedules: Array.isArray(input.announcementSchedules) ? input.announcementSchedules.filter((s: any) => validAnnouncementSchedule(s, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])) : current.announcementSchedules,
@@ -1813,6 +2206,27 @@ ipcMain.handle("lan-remote:status", event => {
   assertTrustedSender(event);
   return lanRemote.status();
 });
+ipcMain.handle("system-audio:status", event => {
+  assertTrustedSender(event);
+  return systemAudioStatus();
+});
+ipcMain.handle("system-audio:open-volume-mixer", async event => {
+  assertTrustedSender(event);
+  if (process.platform !== "win32") return false;
+  await shell.openExternal("ms-settings:apps-volume");
+  return true;
+});
+ipcMain.handle("system-audio:configure", async (event, enabled: unknown, targets: unknown) => {
+  assertTrustedSender(event);
+  if (typeof enabled !== "boolean" || !Array.isArray(targets) || targets.length > 64 ||
+      !targets.every(id => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)))
+    throw new Error("Invalid system audio settings.");
+  return withStoreMutation(async () => {
+    if (shutdownLogging || !systemAudioReady) throw new Error("System Audio settings are unavailable.");
+    await saveSystemAudioPreference(enabled, await pairedSystemAudioTargets(targets));
+    return systemAudioStatus();
+  });
+});
 ipcMain.handle("lan-remote:copy-address", event => {
   assertTrustedSender(event);
   const { url } = lanRemote.status();
@@ -1825,9 +2239,81 @@ ipcMain.handle("lan-remote:rotate-access-code", event => {
   lanRemote.rotateAccessCode();
   return lanRemote.status();
 });
-ipcMain.handle("lan-remote:clients", event => {
+async function restorationEligibility(deviceId: string): Promise<RestorationEligibility | null> {
+  if (!schedulerCertificates.status().ready || await lanPairings.enrolledDevice(deviceId)) return null;
+  const certificates = schedulerCertificates.certificateMetadata(deviceId);
+  if (!certificates.length) return await lanPairings.hasRevokedLegacyPairing(deviceId) ? { kind: "legacy" } : null;
+  if (certificates.some(item => item.status === "active")) return null;
+  const fingerprint = await bootstrapActivation.lastActivatedFingerprint(deviceId);
+  if (!fingerprint || !certificates.some(item => item.fingerprint === fingerprint && item.status === "revoked")) return null;
+  for (const item of certificates) {
+    if (item.enrollmentRequestId && await lanPairings.hasEnrollmentAuthorizationRecord(item.enrollmentRequestId, deviceId)) return { kind: "secure", fingerprint };
+  }
+  return null;
+}
+
+ipcMain.handle("lan-remote:clients", async event => {
   assertTrustedSender(event);
-  return lanPairings.management(lanRemote.status().online);
+  const management = await lanPairings.management(lanRemote.status().online);
+  const journal = await deviceRevocations.snapshot();
+  return { ...management, clients: management.clients.map(client => ({ ...client,
+    certificate: schedulerCertificates.certificateMetadata(client.id).at(-1) || null })),
+    enrollmentRequests: await bootstrapEnrollments.pending(),
+    revocations: await Promise.all(journal.records.map(async ({ operationId, deviceId, kind, state, createdAt, committedAt, restoration }) => ({
+      operationId, deviceId, kind, state, createdAt, committedAt,
+      canRestore: deviceRevocations.canRestore(journal, operationId) && !!await restorationEligibility(deviceId),
+      restoration: restoration ? { requestedAt: restoration.requestedAt, completedAt: restoration.completedAt,
+        superseded: journal.records.filter(item => item.deviceId === deviceId).at(-1)?.operationId !== operationId } : null,
+    }))) };
+});
+ipcMain.handle("lan-bootstrap:decide", async (event, id, approve) => {
+  assertTrustedSender(event);
+  if (typeof id !== "string" || !/^[a-f0-9]{32}$/.test(id) || typeof approve !== "boolean") return false;
+  return bootstrapEnrollments.decide(id, approve);
+});
+ipcMain.handle("cert-enrollment:export-trust", async event => {
+  assertTrustedSender(event);
+  const status = schedulerCertificates.status();
+  if (!status.ready || !status.caCertificatePem) throw new Error("Scheduler certificate identity is unavailable.");
+  const remote = lanRemote.status();
+  const data = { format: "twc-scheduler-trust", version: 1, address: remote.url, caCertificatePem: status.caCertificatePem,
+    fingerprint: certificateFingerprint(status.caCertificatePem) };
+  const result = await dialog.showSaveDialog(win, { title: "Export Scheduler trust information", defaultPath: "twc-scheduler-trust.json", filters: [{ name: "TWC trust information", extensions: ["json"] }] });
+  if (result.canceled || !result.filePath) return false;
+  await fs.writeFile(result.filePath, JSON.stringify(data, null, 2), { flag: "wx", mode: 0o600 });
+  return true;
+});
+ipcMain.handle("cert-enrollment:status", event => {
+  assertTrustedSender(event);
+  const status = schedulerCertificates.status();
+  return { ready: status.ready, recoveryRequired: status.recoveryRequired, fingerprint: status.caCertificatePem ? certificateFingerprint(status.caCertificatePem) : null };
+});
+ipcMain.handle("cert-enrollment:import-csr", async event => {
+  assertTrustedSender(event);
+  const selected = await dialog.showOpenDialog(win, { title: "Import Client certificate request", properties: ["openFile"], filters: [{ name: "TWC Client request", extensions: ["json"] }] });
+  if (selected.canceled || !selected.filePaths[0]) return { cancelled: true };
+  const raw = await fs.readFile(selected.filePaths[0]);
+  if (raw.length > 96 * 1024) throw new Error("The certificate request file is too large.");
+  let input: any;
+  try { input = JSON.parse(raw.toString("utf8")); } catch { throw new Error("The certificate request file is invalid."); }
+  const schedulerCa = schedulerCertificates.status().caCertificatePem;
+  if (!schedulerCa || input?.format !== "twc-client-csr" || input.version !== 1 || input.schedulerFingerprint !== certificateFingerprint(schedulerCa) || typeof input.deviceId !== "string" || !/^[a-f0-9]{64}$/.test(input.deviceId) ||
+      typeof input.csrPem !== "string" || input.csrPem.length > 64 * 1024 || typeof input.clientName !== "string") throw new Error("The certificate request file has an unsupported format.");
+  const paired = await lanPairings.enrolledDevice(input.deviceId);
+  if (!paired) throw new Error("This device is not an active paired Client. Existing pairing records are preserved.");
+  if (schedulerCertificates.certificateMetadata(input.deviceId).some(item => ["pending", "active"].includes(item.status))) throw new Error("This device already has a pending or active certificate.");
+  const approval = await dialog.showMessageBox(win, { type: "question", buttons: ["Approve and Issue", "Cancel"], defaultId: 1, cancelId: 1,
+    title: "Approve Client certificate", message: `Issue a certificate for ${paired.name}?`, detail: `Paired device ID: ${paired.id}\nCSR label: ${input.clientName}\n\nContinue only after confirming the Client identity with the administrator.` });
+  if (approval.response !== 0) return { cancelled: true };
+  const result = await dialog.showSaveDialog(win, { title: "Export issued Client certificate", defaultPath: `${paired.name.replace(/[^A-Za-z0-9_-]/g, "_")}-certificate.json`, filters: [{ name: "TWC Client certificate", extensions: ["json"] }] });
+  if (result.canceled || !result.filePath) return { cancelled: true };
+  const issued = await schedulerCertificates.issueClientCertificate(input.deviceId, input.csrPem);
+  const status = schedulerCertificates.status();
+  const output = { format: "twc-client-certificate", version: 1, deviceId: input.deviceId, certificatePem: issued.certificatePem,
+    caCertificatePem: status.caCertificatePem, fingerprint: issued.fingerprint };
+  await fs.writeFile(result.filePath, JSON.stringify(output, null, 2), { flag: "wx", mode: 0o600 });
+  await schedulerCertificates.activateClientCertificate(input.deviceId, issued.fingerprint);
+  return { cancelled: false, name: paired.name, fingerprint: issued.fingerprint, status: "active" };
 });
 ipcMain.handle("lan-remote:decide-pairing", (event, id, approve) => {
   assertTrustedSender(event);
@@ -1837,14 +2323,47 @@ ipcMain.handle("lan-remote:decide-pairing", (event, id, approve) => {
 ipcMain.handle("lan-remote:revoke-client", async (event, id) => {
   assertTrustedSender(event);
   if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid Client.");
-  await lanPairings.revokeId(id);
-  clientAudio.revokeId(id);
+  const { clients } = await lanPairings.management(lanRemote.status().online);
+  const client = clients.find(item => item.id === id);
+  const known = !!client || await lanPairings.hasDevice(id);
+  const certificates = schedulerCertificates.certificateMetadata(id);
+  const assignment = await clientSync.assignment(id);
+  const store = await readStore();
+  const audioTargets = systemAudio.status().targets.includes(id) ? "System audio: selected target" : "System audio: not selected";
+  const announcements = assignment.announcements.map(key => store.announcementSchedules.find(item => item.id === key)?.name || key).join(", ") || "None";
+  const advertisements = assignment.advertisements.map(key => store.advertisementSchedules.find(item => item.id === key)?.name || key).join(", ") || "None";
+  const answer = await dialog.showMessageBox(win, { type: "warning", buttons: [known ? "Revoke Client" : "Decommission Device ID", "Cancel"], defaultId: 1, cancelId: 1,
+    title: "Review Client identity", message: client ? `Revoke ${client.name}?` : known ? "Durably revoke this inactive Client?" : "Decommission this unknown Device ID on this Scheduler?",
+    detail: `${known ? "" : "This Device ID is absent from the pairing registry. Confirm that this is the original Scheduler and verify any other Scheduler that could still authorize this identity. This confirmation only blocks the ID on this Scheduler.\n\n"}Device ID: ${id}\nCertificates: ${certificates.length ? certificates.map(item => item.status).join(", ") : "None"}\nPairing authorization: ${client ? "Active" : "Inactive"}\nLast connection: ${client?.lastSeen ? new Date(client.lastSeen).toLocaleString() : "Unknown"}\n${audioTargets}\nAnnouncement assignments: ${announcements}\nAdvertisement assignments: ${advertisements}\n\nThe Scheduler will durably revoke all credentials and disconnect this Client. Existing assignments remain attached for review.` });
+  if (answer.response !== 0) return { cancelled: true };
+  return withStoreMutation(() => deviceRevocations.revokeByAdmin(id, known ? undefined : "decommissioned"));
+});
+ipcMain.handle("lan-remote:unrevoke-client", async (event, operationId) => {
+  assertTrustedSender(event);
+  if (typeof operationId !== "string" || !/^[a-f0-9]{32}$/.test(operationId)) throw new Error("Invalid revocation record.");
+  const journal = await deviceRevocations.snapshot();
+  const record = journal.records.find(item => item.operationId === operationId);
+  if (!record || !deviceRevocations.canRestore(journal, operationId) || !await restorationEligibility(record.deviceId))
+    throw new Error("This revocation is not eligible for restoration.");
+  const answer = await dialog.showMessageBox(win, {
+    type: "warning", buttons: ["Authorize Secure Restoration", "Cancel"], defaultId: 1, cancelId: 1,
+    title: "Unrevoke Client", message: "Authorize secure restoration for this Client?",
+    detail: `Device ID: ${record.deviceId}\n\nConfirm only if the prior revocation was reversible and the original Client and private key are still trusted. Keep compromised or permanently decommissioned devices revoked.\n\nThis confirmation authorizes the original Client to recover secure credentials. Access stays blocked until the Client activates its new certificate and pairing token.`,
+  });
+  if (answer.response !== 0) return { cancelled: true };
+  return withStoreMutation(async () => {
+    await deviceRevocations.authorizeRestoration(operationId, restorationEligibility);
+    return { cancelled: false };
+  });
 });
 ipcMain.handle("lan-remote:revoke-pairings", async event => {
   assertTrustedSender(event);
-  lanRemote.rotateAccessCode();
-  await lanPairings.revokeAll();
-  clientAudio.clear();
+  await withStoreMutation(async () => {
+    lanRemote.rotateAccessCode();
+    const { clients } = await lanPairings.management(false);
+    for (const client of clients) await deviceRevocations.revokeByAdmin(client.id);
+    await lanPairings.revokeAll();
+  });
 });
 ipcMain.handle("advertisements:dispatch", async (event, scheduleId: string, id: string, at: number) => {
   assertTrustedSender(event);
@@ -1875,15 +2394,49 @@ ipcMain.handle("lan-remote:random-advertisement-times", (event, entries) => {
 });
 ipcMain.handle("lan-remote:configure", async (event, enabled) => {
   assertTrustedSender(event);
+  if (enabled && !deviceIdentityMigrationReady) throw new Error("LAN access is disabled because Client identity records need migration review.");
   if (typeof enabled !== "boolean") throw new Error("Invalid LAN remote access preference.");
   return withStoreMutation(async () => {
     if (shutdownLogging) throw new Error("The application is shutting down.");
-    if (!enabled) await lanRemote.configure(false);
     const preference = lanRemotePreference();
-    await fs.writeFile(preference + ".tmp", enabled ? "enabled" : "disabled");
-    await fs.rename(preference + ".tmp", preference);
-    if (enabled && !shutdownLogging) await lanRemote.configure(true);
-    return lanRemote.status();
+    let previous = "disabled";
+    try { previous = (await fs.readFile(preference, "utf8")) === "enabled" ? "enabled" : "disabled"; startupLog("[remote-access] preference read: success."); }
+    catch (error: any) {
+      if (error?.code !== "ENOENT") { startupLog(`[remote-access] preference read: failed: ${remoteErrorText(error)}`); throw new Error(`Remote Access preference read failed: ${remoteErrorText(error)}`); }
+      startupLog("[remote-access] preference read: no saved preference; defaulting to disabled.");
+    }
+    try {
+      await fs.mkdir(path.dirname(preference), { recursive: true });
+      await fs.writeFile(preference + ".tmp", enabled ? "enabled" : "disabled");
+      await fs.rename(preference + ".tmp", preference);
+      startupLog(`[remote-access] preference write: success (${enabled ? "enabled" : "disabled"}).`);
+    } catch (error) {
+      startupLog(`[remote-access] preference write: failed: ${remoteErrorText(error)}`);
+      await fs.unlink(preference + ".tmp").catch(() => undefined);
+      throw new Error(`Remote Access preference write failed: ${remoteErrorText(error)}`);
+    }
+    try {
+      const verified = await fs.readFile(preference, "utf8");
+      startupLog(`[remote-access] preference verification: ${verified === (enabled ? "enabled" : "disabled") ? "success" : "failed"}.`);
+      if (verified !== (enabled ? "enabled" : "disabled")) throw new Error("Saved preference did not match the requested value.");
+    } catch (error) {
+      startupLog(`[remote-access] preference verification: failed: ${remoteErrorText(error)}`);
+      await fs.writeFile(preference, previous).catch(() => undefined);
+      throw new Error(`Remote Access preference verification failed: ${remoteErrorText(error)}`);
+    }
+    try {
+      await lanRemote.configure(enabled);
+      if (enabled) assertRemoteListenersReady(lanRemote.status());
+      else startupLog("[remote-access] listeners stopped: ports 38945, 38944, 38942.");
+      startupLog(`[remote-access] overall initialization: ${enabled ? "ready" : "disabled"}.`);
+      return lanRemote.status();
+    } catch (error) {
+      const failure = `Remote Access listener startup failed: ${remoteErrorText(error)}`;
+      startupLog(`[remote-access] overall initialization: failed: ${remoteErrorText(error)}; restoring ${previous} state.`);
+      await lanRemote.configure(previous === "enabled").catch(restoreError => startupLog(`[remote-access] listener rollback failed: ${remoteErrorText(restoreError)}`));
+      await fs.writeFile(preference, previous).catch(restoreError => startupLog(`[remote-access] preference rollback failed: ${remoteErrorText(restoreError)}`));
+      throw new Error(failure);
+    }
   });
 });
 ipcMain.handle("audio:renderer-activity", (event, kind, generation, active, resumeOnExit) => {
@@ -2147,20 +2700,11 @@ ipcMain.handle("spotify:playlists", async (event) => {
   while (offset <= 100000) {
     const body = await spotifyRequest("GET", `/me/playlists?limit=50&offset=${offset}`, undefined, AbortSignal.timeout(15_000));
     if (!Array.isArray(body?.items)) throw new Error("Spotify did not return a playlist list.");
-    all.push(
-      ...(body.items || []).map((p: any) => ({
-        id: p.id,
-        uri: p.uri,
-        name: p.name,
-        description: p.description || "",
-        tracks: p.items?.total ?? p.tracks?.total ?? 0,
-        image: p.images?.[0]?.url || null,
-      })),
-    );
+    all.push(...body.items);
     offset += body.limit || 50;
     if (!body.next || !body.items?.length) break;
   }
-  return all;
+  return normalizePlaylists(all, "spotify");
 });
 async function spotifyRequest(
   method: string,
@@ -2170,7 +2714,10 @@ async function spotifyRequest(
   beforeSend?: () => void,
 ): Promise<any | null> {
   try {
-    return await requestSpotifyApi({
+    // Existing Quiet Hours and scheduled audio must still be able to silence an active device.
+    if (method !== "GET" && /^\/me\/player(?:\/|\?|$)/.test(endpoint) && !/^\/me\/player\/pause(?:\?|$)/.test(endpoint))
+      await desktop?.requireRunning();
+    const response = await requestSpotifyApi({
       method,
       endpoint,
       body,
@@ -2180,11 +2727,13 @@ async function spotifyRequest(
       refreshAccessToken: () => validAccessToken(true),
       onRetry: (attempt, status, retryAfter) => addLog("warn", `Spotify request retry ${attempt}/2${status ? ` after HTTP ${status}` : " after a temporary network failure"}${retryAfter ? `; Retry-After ${retryAfter}s` : ""}.`),
     });
+    if (method === "PUT" && /^\/me\/player\/play(?:\?|$)/.test(endpoint)) spotifyManuallyPaused = false;
+    return response;
   } catch (error) {
     throw new Error(redactSecrets(error));
   }
 }
-async function freshSpotifyDevices(signal?: AbortSignal) {
+async function freshSpotifyDevices(signal?: AbortSignal): Promise<any[]> {
   const response = await spotifyRequest("GET", "/me/player/devices", undefined, signal);
   if (!Array.isArray(response?.devices)) throw new Error("Spotify did not return a fresh device list.");
   return response.devices;
@@ -2199,6 +2748,8 @@ async function changeClientPlaylist(playlistId: string) {
     const { playlists } = await readStore();
     if (!playlists.some(item => isRecord(item) && item.id === playlistId))
       return { status: 404, error: "That playlist is no longer available in the Scheduler. Choose another playlist." } as const;
+    await desktop?.requireRunning(true);
+    if (audioBlocked()) return blocked;
     await verifyScheduledPlaybackScopes();
     const playlistUri = spotifyPlaylistUri(playlistId);
     const signal = AbortSignal.timeout(14_000);
@@ -2220,13 +2771,15 @@ async function changeClientPlaylist(playlistId: string) {
       },
     });
     if (audioBlocked()) return blocked;
-    return { playback: observePlayback(state, devices) };
+    return { playback: await playbackWithPlaylist(observePlayback(state, devices)) };
   } catch (error) {
     if (audioBlocked() || (error instanceof Error && error.message.includes(blocked.error))) return blocked;
+    if (error instanceof Error && error.message === spotifyDesktopRequired)
+      return { status: 409, error: spotifyDesktopRequired } as const;
     if (error instanceof NoActiveSpotifyDeviceError)
-      return { status: 409, error: "No controllable Spotify device is active. Start Spotify playback on a device and try again." } as const;
-    await addLog("warn", `Client playlist change failed: ${redactSecrets(error)}`).catch(() => {});
-    return { status: 502, error: "Spotify could not confirm playback of the selected playlist. Check the Scheduler’s Spotify connection and try again." } as const;
+      return { status: 409, error: "No controllable Spotify device is active. Start Spotify playback on a device and try again.", cause: error } as const;
+    await addLog("warn", "Client playlist change failed. See the Main Scheduler console for diagnostics.").catch(() => {});
+    return { status: 502, error: "Spotify could not confirm playback of the selected playlist. Check the Scheduler’s Spotify connection and try again.", cause: error } as const;
   } finally {
     spotifyCommandInFlight = null;
   }
@@ -2234,15 +2787,16 @@ async function changeClientPlaylist(playlistId: string) {
 async function logSpotifyDeviceSnapshot(devices: any[], stage: string, source: string) {
   await addLog("info", `Spotify ${source} device response (${stage}): ${JSON.stringify(sanitizeSpotifyDevices(devices))}`);
 }
-ipcMain.handle("spotify:playback", async (event) => {
+ipcMain.handle("spotify:playback", async (event, includeDisplay = false) => {
   assertTrustedSender(event);
-  return currentPlayback();
+  const playback = await currentPlayback();
+  return includeDisplay === true ? playbackWithPlaylist(playback) : playback;
 });
 ipcMain.handle(
   "spotify:control",
   async (event, action: string, value?: number) => {
     assertTrustedSender(event);
-    return controlSpotifyPlayback(action, value, stage => event.sender.send("spotify:playback-stage", { stage }));
+    return playbackWithPlaylist(await controlSpotifyPlayback(action, value, stage => event.sender.send("spotify:playback-stage", { stage })));
   },
 );
 async function controlSpotifyPlayback(action: string, value?: number, onStage?: (stage: string) => void) {
@@ -2259,6 +2813,8 @@ async function controlSpotifyPlayback(action: string, value?: number, onStage?: 
       (!Number.isInteger(value) || value! < 0 || value! > 100)
     )
       throw new Error("Invalid Spotify volume. Choose a value from 0 to 100.");
+      if (action !== "pause") await desktop?.requireRunning(action === "play");
+      assertSpotifyControlsAvailable();
       if (action === "play") {
         await verifyScheduledPlaybackScopes();
         const started = await startSpotifyPlayback({
@@ -2311,6 +2867,8 @@ async function controlSpotifyPlayback(action: string, value?: number, onStage?: 
           },
         });
         await addLog("info", "Spotify playback verification result: pause confirmed.");
+        monitorPreviouslyPlaying = false;
+        spotifyManuallyPaused = true;
         return observePlayback(confirmed, []);
       }
       const playback = await currentPlayback();
@@ -2349,7 +2907,6 @@ async function controlSpotifyPlayback(action: string, value?: number, onStage?: 
         `Spotify playback command completed: ${action}${action === "volume" ? ` ${value}%` : ""}.`,
       );
       const confirmed = await currentPlayback();
-      if (action === "volume") lanRemote.updatePlayback(confirmed);
       await addLog("info", `Spotify playback verification result: ${action} state refreshed.`);
       return confirmed;
     } catch (e) {
@@ -2383,6 +2940,37 @@ function observePlayback(state: any, devices: any[]) {
   observedPlayback = { at: Date.now(), value };
   return value;
 }
+const playlistNames = new Map<string, { expires: number; name: Promise<string | null> }>();
+
+async function playbackWithPlaylist(value: any) {
+  if (!value) {
+    if (observedPlayback?.value === null) lanRemote.updatePlayback(null);
+    return null;
+  }
+  const id = playbackPlaylistId(value.context?.uri);
+  let playlistName: string | null = null;
+  if (id && (value.is_playing === true || value.playlistPaused === true)) {
+    const store = await readStore().catch(() => null);
+    const saved = store?.playlists.find(item => isRecord(item) && item.id === id);
+    if (isRecord(saved) && typeof saved.name === "string") playlistName = saved.name.trim().slice(0, 200) || null;
+    if (!playlistName) {
+      let entry = playlistNames.get(id);
+      if (!entry || entry.expires <= Date.now()) {
+        if (playlistNames.size >= 32) playlistNames.delete(playlistNames.keys().next().value!);
+        entry = {
+          expires: Date.now() + 60_000,
+          name: spotifyRequest("GET", `/playlists/${id}?fields=name`, undefined, AbortSignal.timeout(2000))
+            .then(playlist => typeof playlist?.name === "string" ? playlist.name.trim().slice(0, 200) || null : null, () => null),
+        };
+        playlistNames.set(id, entry);
+      }
+      playlistName = await entry.name;
+    }
+  }
+  const result = { ...value, playlistName };
+  if (observedPlayback?.value === value) lanRemote.updatePlayback(result);
+  return result;
+}
 function playbackSnapshot(state: any, devices: any[]) {
   const selected = usableDevice(state, devices);
   if (!state && !selected) return null;
@@ -2403,9 +2991,11 @@ function playbackSnapshot(state: any, devices: any[]) {
       item: null,
       actions: { disallows: {} },
     };
+  const playlistPaused = state.is_playing === false && state.device?.is_active === true &&
+    !!playbackPlaylistId(state.context?.uri);
   // Preserve Spotify's reported playing state even if the device endpoint is briefly stale.
-  if (!sameActiveDevice) return { ...state, device, activeDeviceName };
-  return { ...state, device, activeDeviceName, actions: state.actions };
+  if (!sameActiveDevice) return { ...state, device, activeDeviceName, playlistPaused };
+  return { ...state, device, activeDeviceName, playlistPaused, actions: state.actions };
 }
 function publishSpotifyHealth(next: SpotifyMonitorSnapshot) {
   const changed = next.state !== spotifyHealth.state || next.deviceKey !== spotifyHealth.deviceKey;
@@ -2417,9 +3007,72 @@ function publishSpotifyHealth(next: SpotifyMonitorSnapshot) {
   void addLog("info", `Spotify connection state changed: ${safePrevious.state} -> ${safeNext.state}${next.deviceName ? `; device ${next.deviceName}` : ""}.`).catch(() => {});
   for (const window of BrowserWindow.getAllWindows()) if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send("spotify:health", safeNext);
 }
+
+const logDesktop = (level: string, message: string) => {
+  void addLog(level, message).catch(() => startupLog(message));
+};
+const desktop = process.platform === "win32" ? new SpotifyDesktop({
+  detect: findSpotifyInstallation,
+  processes: findSpotifyProcesses,
+  initialized: spotifyDesktopInitialized,
+  launch: launchSpotifyInstallation,
+  crashed: spotifyCrashRecorded,
+  async canRecover() {
+    const { settings, schedules } = await readStore();
+    return settings.schedulerEnabled === true && !spotifyManuallyPaused && !audioActivity().blocked &&
+      !activeQuietSchedules(schedules as any, new Date()).length && !announcementService?.status().busy &&
+      !clientSpotify.startingAudio() && !spotifyCommandInFlight;
+  },
+  onAbsent() {
+    monitorPreviouslyPlaying = false;
+    publishSpotifyHealth({ state: "reconnecting", connected: false, message: "Spotify Desktop closed. Open Spotify to reconnect playback." });
+  },
+  missing() {
+    if (shutdownLogging) return;
+    logDesktop("warn", spotifyDesktopRequired);
+    publishSpotifyHealth({ state: "playback-error", connected: false, message: spotifyDesktopRequired });
+    void dialog.showMessageBox({
+      type: "warning",
+      title: "Spotify Desktop required",
+      message: spotifyDesktopRequired,
+      buttons: ["Download Spotify", "Close"],
+      defaultId: 0,
+      cancelId: 1,
+    }).then(result => {
+      if (result.response === 0 && !shutdownLogging) return shell.openExternal("https://www.spotify.com/download/windows/");
+    }).catch(() => logDesktop("warn", "Could not display the Spotify Desktop installation prompt or open the download page."));
+  },
+  failed(message) {
+    logDesktop("warn", message);
+    publishSpotifyHealth({ state: "playback-error", connected: false, message });
+  },
+  log: logDesktop,
+  async readiness(signal) {
+    let next: SpotifyMonitorSnapshot;
+    try {
+      next = (await readToken())?.access_token
+        ? classifySpotifyHealth({ authenticated: true, devices: (await freshSpotifyDevices(signal))
+          .filter(device => typeof device?.id === "string" && device.id.length > 0) })
+        : classifySpotifyHealth({ authenticated: false });
+    } catch (error) {
+      next = classifySpotifyHealth({ authenticated: true, error });
+    }
+    if (!shutdownLogging) publishSpotifyHealth(next);
+    return {
+      ready: next.state === "connected",
+      terminal: next.state === "disconnected" || next.state === "authentication-required",
+      message: next.state === "no-playback-device"
+        ? "No available controllable playback device. Sign in to Spotify Desktop with the authorized account and check Available Devices."
+        : next.message,
+    };
+  },
+}) : undefined;
+
 async function spotifyMonitorTick() {
+  if (shutdownLogging || desktop?.connecting) return;
   if (spotifyHealthInFlight) return spotifyHealthInFlight;
   spotifyHealthInFlight = (async () => {
+    if (desktop && !await desktop.running().catch(() => false)) return;
     const token = await readToken();
     if (!token?.access_token) {
       if (spotifyHealth.state !== "authentication-required") publishSpotifyHealth(classifySpotifyHealth({ authenticated: false }));
@@ -2434,7 +3087,7 @@ async function spotifyMonitorTick() {
       const next = classifySpotifyHealth({ authenticated: true, devices });
       publishSpotifyHealth(next);
       if (next.state === "no-playback-device") await addLog("warn", "Spotify has no available controllable playback device.");
-      if (monitorPreviouslyPlaying === true && playback?.is_playing !== true) await recoverUnexpectedPlaybackStop();
+      if (!spotifyCommandInFlight && monitorPreviouslyPlaying === true && playback?.is_playing !== true) await recoverUnexpectedPlaybackStop();
       monitorPreviouslyPlaying = playback?.is_playing === true;
     } catch (error) {
       const next = classifySpotifyHealth({ authenticated: true, error });
@@ -2445,6 +3098,7 @@ async function spotifyMonitorTick() {
   return spotifyHealthInFlight;
 }
 async function recoverUnexpectedPlaybackStop() {
+  if (spotifyManuallyPaused) return;
   const now = new Date(), day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][now.getDay()];
   const store = await readStore();
   const announcement = announcementService?.status();
@@ -2614,6 +3268,9 @@ async function executeScheduleBoundary(event: Boundary): Promise<void | { skippe
     return { skipped: "An announcement or advertisement is active." };
   }
   if (boundary === "start") {
+    await desktop?.requireRunning(true);
+    if (audioActivity().blocked || announcementService?.status().busy)
+      return { skipped: "An announcement or advertisement is active." };
     const store = await readStore();
     if (activeQuietSchedules(store.schedules as any, new Date()).length) {
       await addLog("info", `Skipped scheduled playback for ${schedule.name} because a No Playback schedule is active.`);
