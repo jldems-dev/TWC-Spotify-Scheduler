@@ -7,6 +7,7 @@ dist/
 dist-electron/
 release/
 release-remote/
+docs/
 
 # Build caches
 .electron-builder-cache/
