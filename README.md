@@ -135,7 +135,23 @@ The versions below come from the source manifests. Published versions and asset 
 
 ### What's New
 
-Write the user-facing notes in the body of the matching GitHub Release. Use the Scheduler's `v<version>` release for Scheduler changes and the Client's `client-v<version>` release for Client changes. Both apps require the matching uploaded installer and update metadata shown in the table. Use Markdown headings such as `### New Features`, `### Improvements`, `### Bug Fixes` and `### Security` followed by bullets or short paragraphs. Include only applicable sections. Edit the generated notes to add user-facing content. The apps omit GitHub's generated “What's Changed,” “New Contributors” and “Full Changelog” sections.
+Each workflow generates the body for its matching GitHub Release with the application name, version and tag. The generator lists GitHub Releases with the workflow token and finds the closest published same-application tag in the target tag's Git history. It calls GitHub's Generate Release Notes endpoint with that baseline and uses generated PR links for matching squash commits. It builds the entries from commit subjects in that Git range so each app receives only its classified changes. The first release uses history reachable from its tag. GitHub release bodies always include a readable message when there are no classified entries. [GitHub release notes API](https://docs.github.com/en/rest/releases/releases#generate-release-notes-content-for-a-release)
+
+| Commit prefix | Release section |
+| --- | --- |
+| `feat:` | New Features |
+| `perf:`, `refactor:` | Improvements |
+| `fix:` | Bug Fixes |
+| `security:` | Security Updates |
+| `docs:` | Other Changes |
+
+Write the commit subject or squash-merge PR title as a short description of the user-visible change. Unscoped conventional commits are inferred when their changed paths belong to one application. Use `fix(scheduler): …`, `feat(client): …`, or `security(shared): …` for mixed or shared paths. Use `shared` only when the same description applies to both apps. Use separate scoped commits when the descriptions differ. Communicate internal-only changes using `chore:`, `ci:`, `build:`, `test:`, or `style:`. Workflow-only, test-only, lockfile-only and release-housekeeping changes are excluded by path.
+
+Ambiguous or nonconventional changes are skipped and their commit SHAs appear in the workflow log. Some older commits bundle both applications under generic release subjects, so their notes require manual review. Before cutting a tag, scope any new ambiguous commits or squash titles. For an already published release, review skipped commits and add verified user-facing descriptions to the appropriate GitHub Release body. Workflow reruns preserve existing release bodies, including empty ones. Scheduler asset replacement is available through manual dispatch.
+
+Both apps require the matching uploaded installer and update metadata shown in the table. The apps render the categorized Markdown from the matching body and omit the Full Changelog link.
+
+Run `node --test .github/scripts/release-notes.test.cjs release-notes.test.cjs` to check generation and What’s New compatibility locally.
 
 The installed apps read the GitHub Releases API in the main process using a deployment-supplied read credential from `GH_TOKEN` or `GITHUB_TOKEN`, the environment names used by electron-updater's private GitHub provider. For a private repository the credential needs repository Contents read access. Supply it through the deployment environment and keep it out of source, packages and logs. The checked-in update feeds do not provision a runtime credential. What's New uses the local cache when a credential is missing or the request fails. The update feeds, downloads and verification use their existing paths. [GitHub Releases API permissions](https://docs.github.com/en/rest/releases/releases#list-releases)
 

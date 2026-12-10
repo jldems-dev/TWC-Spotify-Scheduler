@@ -21,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@v4
@@ -85,11 +86,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
+          $env:RELEASE_TAG = $tag
           $assets = @('release-remote/TWC-Spotify-Client-Setup.exe', 'release-remote/client.yml')
-          gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName 2>$null | Out-Null
-          $created = $LASTEXITCODE -ne 0
+          $notesFile = Join-Path $env:RUNNER_TEMP "client-notes-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.md"
+          $releaseState = node .github/scripts/release-notes.cjs client $notesFile
+          if ($LASTEXITCODE -ne 0 -or $releaseState -cnotin @('create', 'existing')) {
+            throw 'Could not prepare Client release notes.'
+          }
+          $created = $releaseState -ceq 'create'
           if ($created) {
-            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --verify-tag --latest=false --title "TWC Spotify Client $($tag.Substring(8))" --generate-notes
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --verify-tag --latest=false --title "TWC Spotify Client $($tag.Substring(8))" --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw 'Client release upload failed.' }
           }
           $dir = Join-Path $env:RUNNER_TEMP "client-assets-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
